@@ -4,11 +4,12 @@
 
 SDR 转 HDR10 提供三种独立管线（显卡有损编码默认经 Vulkan + `libplacebo` GLSL GPU 着色器执行；CPU / 无损编码经 `zscale` + LUT 浮点管线执行）：
 
-- **影院均衡高光（`balanced`，1000 nit，默认）**：解析输入颜色信息 → `Gamma 2.2` 线性解码 → `BT.709→BT.2020` 线性色域变换 → 零凹陷通透暗部与 1000 nit 高光余量曲线 → PQ / BT.2020 → 10-bit YUV 4:2:0 → HEVC / MP4·MKV（`MaxCLL = 1000 / MaxFALL = 260`）。
-- **柔和暗室保护（`natural`，450 nit）**：解析输入颜色信息 → `BT.1886` 线性解码 → `BT.709→BT.2020` 线性色域变换 → 保守等色度高光保护曲线（峰值 `450 nits`）→ PQ / BT.2020 → 10-bit YUV 4:2:0 → HEVC / MP4（`MaxCLL = 450 / MaxFALL = 200`）。
-- **高对比风格（`vivid`，原版）**：解析输入颜色信息 → 浮点非线性 RGB → 色差增益（`U/V × 0.56`）→ 65,536 点一维对数曲线 / 等价着色器 → PQ / BT.2020 → 10-bit YUV 4:2:0 → HEVC / MP4（`MaxCLL = 1000 / MaxFALL = 1000`）。
+- **影院均衡高光（`balanced`，1000 nit，默认）**：解析输入颜色信息 → `Gamma 2.2`（可微调 `2.00–2.50`）线性解码 → `BT.709→BT.2020` 线性色域变换 → 零凹陷通透暗部与 1000 nit（可微调 `400–1500 nit`）高光余量曲线 → PQ / BT.2020 → 10-bit YUV 4:2:0 → HEVC / MP4·MKV（默认 `MaxCLL = 1000 / MaxFALL = 260`，微调后自动联动更新）。
+- **柔和暗室保护（`natural`，450 nit）**：解析输入颜色信息 → `BT.1886`（可微调 `2.00–2.50`）线性解码 → `BT.709→BT.2020` 线性色域变换 → 保守等色度高光保护曲线（默认峰值 `450 nits`，可微调）→ PQ / BT.2020 → 10-bit YUV 4:2:0 → HEVC / MP4·MKV（默认 `MaxCLL = 450 / MaxFALL = 200`）。
+- **高对比风格（`vivid`，原版）**：解析输入颜色信息 → 浮点非线性 RGB → 色差增益（`U/V × 0.56`）→ 65,536 点一维对数曲线 / 等价着色器 → PQ / BT.2020 → 10-bit YUV 4:2:0 → HEVC / MP4·MKV（`MaxCLL = 1000 / MaxFALL = 1000`）。
+- **NVIDIA RTX AI HDR（`rtx_hdr`，可选外置引擎）**：通过外部 `RTXVideoProcessor.exe` + NVIDIA 官方 `nvngx_truehdr.dll` 在 RTX Tensor Core 上执行神经反色调映射，输出 10-bit HEVC 后由 FFmpeg 流复制封包多音轨、字幕与标准 HDR10 VUI / `Mastering display` / `MaxCLL` 元数据。
 
-三者均为确定性数学规则，不包含场景识别或凭空生成原片已丢失的高光细节。
+前三种内置曲线均为确定性数学规则，不包含场景识别或凭空生成原片已丢失的高光细节；外置 `rtx_hdr` 引擎则采用 NVIDIA 专有 AI 模型逐帧分析亮度分布。
 
 ## 颜色与亮度
 
@@ -83,21 +84,23 @@ SDR 转 HDR10 提供三种独立管线（显卡有损编码默认经 Vulkan + `l
 - 快速：`ultrafast`，CRF 21。
 - 标准：`fast`，CRF 19。
 - 精细：`medium`，CRF 18。
+- 接近原片大小（有损）：`medium`，ABR 目标码率（`-b:v / -maxrate:v / -bufsize:v`），按原文件大小、所选轨道体积估算与 1% 封装余量动态计算。
 - 画面无损：`lossless=1`（`fast` 预设），不传 CRF 参数。
 - 关键帧间隔统一为 `4 秒`（`-g round(fps * 4)`），HDR10 颜色标记与静态元数据通过 `-x265-params` 写入码流。
 
-### 显卡硬件编码（10-bit Main 10 / `p010le`）
+### 显卡硬件编码（10-bit Main 10 / `p010le` / Vulkan `p010`）
 
-- **NVIDIA NVENC（`hevc_nvenc`）**：快速 `p2 / VBR CQ 25`；标准 `p5 / VBR CQ 23`；精细默认单遍 `p6 / VBR CQ 21 / spatial-aq`（启用 `--multipass` 时切换 `p7 / multipass qres`）；画面无损 `-preset p4 -tune lossless`（若本地显卡自检通过）。
-- **Intel QSV（`hevc_qsv`）**：针对 10-bit HDR10 校准为快速 `faster / ICQ 23`、标准 `medium / ICQ 21`、精细 `slow / ICQ 19`，并在运行时自检通过时自动启用 `-extbrc 1 -mbbrc 1 -adaptive_i 1 -adaptive_b 1`（不支持无损档；不兼容 ExtBRC 的驱动自动回退纯 ICQ）。
-- **AMD AMF（`hevc_amf`）**：启用 `-bitdepth 10`，快速 `speed / CQP 25`；标准 `balanced / CQP 23`；精细 `quality / CQP 21`（不支持无损档）。
+- **NVIDIA NVENC（`hevc_nvenc`）**：快速 `p2 / VBR CQ 25`；标准 `p5 / VBR CQ 23`；精细默认单遍 `p6 / VBR CQ 21 / spatial-aq`（启用 `--multipass` 时切换 `p7 / multipass qres`）；接近原片大小 `p6 / VBR 目标码率`；画面无损 `-preset p4 -tune lossless`（若本地显卡自检通过）。
+- **Intel QSV（`hevc_qsv`）**：快速 `veryfast / ICQ 23`（不启用 `ExtBRC/MBBRC`，最大化 4K 编码吞吐）；标准 `medium / ICQ 21`、精细 `slow / ICQ 19`、接近原片大小 `slow / VBR 目标码率` 在运行时自检通过时自动启用 `-extbrc 1`（标准/精细同时开启 `-mbbrc 1 -adaptive_i 1 -adaptive_b 1`；不支持无损档，旧驱动自动回退纯 ICQ）。
+- **AMD AMF（`hevc_amf`）**：启用 `-bitdepth 10`，快速 `speed / CQP 25`；标准 `balanced / CQP 23`；精细 `quality / CQP 21`；接近原片大小 `quality / vbr_peak`（不支持无损档）。
+- **Vulkan 全显存零拷贝（`hevc_vulkan`，实验）**：`-profile:v main10 -async_depth 4`，快速 / 标准 / 精细分别使用 `QP 25 / 23 / 21`，接近原片大小使用 `-rc_mode vbr`；全程保持 `AV_PIX_FMT_VULKAN (p010)` 显存直连，并通过 `-bsf:v hevc_metadata=colour_primaries=9:transfer_characteristics=16:matrix_coefficients=9:video_full_range_flag=0` 写入完整 HDR10 VUI 信号标记（不支持无损档，保持手动选用）。
 
 ### 滤镜衔接、GPU 色彩加速与元数据传播
 
-- **默认路径**（`--gpu-filter auto`）优先使用通过自检的 Vulkan/libplacebo GPU 滤镜。输入或设备不支持时回退 SIMD 色彩处理。自动模式按逻辑处理器数为软件解码和滤镜分别分配 1～4 个线程。
-- `--gpu-filter simd` 显式启用多线程 zscale、LUT、ordered 抖动和 p010le 输出，交由显卡编码。`--gpu-filter on` 保留现有 Vulkan 请求语义。HDR 色彩着色器支持的输入与硬解能力分别检查，H.264 使用软件解码。
+- **默认全速路径**（`--gpu-filter auto`）：优先使用通过自检的轻量化 Vulkan/`libplacebo` GPU 滤镜（无缩放时 `upscaler=bilinear:downscaler=bilinear` 且 `dithering=none`，实测与参考 CPU 10-bit 像素误差 ≤ 4/1023），并默认分配全线程（最多 16 线程）解码；输入或设备不支持时回退多线程 CPU SIMD 色彩处理。勾选 **后台低占用模式**（`--background`）时将解码与滤镜线程限制在 ≤4 线程。
+- `--gpu-filter simd` 显式启用多线程 zscale、LUT、ordered 抖动和 p010le 输出，交由显卡编码。`--gpu-filter on` 保留 Vulkan 请求语义。非 Vulkan 编码器在 HEVC / AV1 时启用 Vulkan 硬解、H.264 保留多线程 CPU 解码；选用 `vulkan` 零拷贝编码器时 H.264 / HEVC / AV1 均可全程驻留显存。
 - **精确参考浮点路径（CPU 编码 / 画面无损 / `--gpu-filter off`）**：使用 `zscale`（`spline36 + error_diffusion`）+ LUT 输出确定性 `yuv420p10le`（硬件无损档追加 `,format=p010le`），保证逐帧 SHA-256 校验 100% 确定一致。
-- 硬件编码通过输入流选项 `-mastering_display:<stream>` 与 `-content_light:<stream>` 传入 HDR10 静态元数据（放在 `-i` 之前），并配合输出 VUI 标记（`bt2020` / `smpte2084` / `bt2020nc` / `tv`）和 `hvc1` 标签。
+- 硬件编码通过输入流选项 `-mastering_display:<stream>` 与 `-content_light:<stream>` 传入 HDR10 静态元数据（放在 `-i` 之前），并配合输出 VUI 标记（`bt2020` / `smpte2084` / `bt2020nc` / `tv`）和 `hvc1` 标签（MKV 省略 `hvc1`）。
 - 硬件编码限用于 `160×128` 至 `8192×8192` 的输出分辨率；超出范围或显卡不支持无损时，“自动”模式会回退到 `libx265`。
 
 前三档根据画质目标分配码率，输出大小取决于内容复杂度。无损档保留进入编码器的 10-bit 4:2:0 像素，可能产生很大的码率。

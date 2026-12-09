@@ -5,10 +5,12 @@ Requires FFmpeg with zscale/lut1d/lut3d/libx265. No third-party Python packages 
 """
 import json
 import math
+import os
 from pathlib import Path
 import random
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -200,6 +202,7 @@ class ConversionTests(unittest.TestCase):
                 v = core.video_stream(data)
                 v.update(duration="N/A", avg_frame_rate="N/A", sample_aspect_ratio="N/A",
                          side_data_list=[{"rotation": "N/A"}])
+                v.get("tags", {}).pop("DURATION", None)
                 data["format"]["duration"] = "N/A"
                 audio = next(s for s in data["streams"] if s.get("codec_type") == "audio")
                 audio.update(sample_rate="N/A", duration="N/A")
@@ -213,6 +216,96 @@ class ConversionTests(unittest.TestCase):
         self.assertEqual(result["plan"]["source"]["duration"], 0)
         self.assertEqual(result["plan"]["source"]["fps"], 25)
         self.assertTrue(any(e.get("total") == 0 for e in events if "total" in e))
+
+    def test_middle_mkv_preview_uses_video_duration_and_clips_copied_tracks(self):
+        subtitle = self.dir / "crossing.srt"
+        subtitle.write_text("1\n00:00:01,000 --> 00:00:05,000\nfirst\n\n"
+                            "2\n00:00:05,300 --> 00:00:08,200\nsecond\n\n"
+                            "3\n00:00:09,800 --> 00:00:13,000\nlast\n", encoding="utf-8")
+        source = self.dir / "long-gop.mkv"
+        result = core.capture([core.find_tool("ffmpeg"), "-v", "error", "-f", "lavfi", "-i",
+                               "testsrc2=size=384x160:rate=24:duration=12", "-f", "lavfi", "-i",
+                               "aevalsrc=0.25*sin(2*PI*(300*t+20*t*t)):s=48000:d=12", "-i", str(subtitle),
+                               "-map", "0:v", "-map", "1:a", "-map", "2:s", "-c:v", "libx265", "-preset", "ultrafast",
+                               "-x265-params", "keyint=96:min-keyint=96:scenecut=0:pools=2:log-level=error",
+                               "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
+                               "-ac", "6", "-c:a", "eac3", "-c:s", "srt", str(source)])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertAlmostEqual(core.source_properties(core.probe(source))["duration"], 12, delta=.05)
+
+        def packets(file, stream):
+            result = core.capture([core.find_tool("ffprobe"), "-v", "error", "-select_streams", stream,
+                                   "-show_packets", "-show_data_hash", "sha256", "-show_entries",
+                                   "packet=pts_time,duration_time,data_hash", "-of", "json", str(file)])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return json.loads(result.stdout)["packets"]
+
+        source_hashes = [packet["data_hash"] for packet in packets(source, "a:0")]
+        for start, seconds in ((3, 3), (11, 1)):
+            with self.subTest(start=start):
+                output = self.dir / f"preview-{start}.mkv"
+                report = core.convert(core.Options(str(source), str(output), encoder="cpu", quality="fast",
+                                                   start=start, duration=3))
+                valid = report["validation"]
+                self.assertAlmostEqual(valid["video_duration_seconds"], seconds, delta=.05)
+                self.assertLess(float(valid["stream"]["start_time"]), .05)
+                self.assertAlmostEqual(float(valid["format"]["duration"]), seconds, delta=.06)
+                self.assertEqual(len(packets(output, "v:0")), seconds * 24)
+                audio = packets(output, "a:0")
+                self.assertEqual(core.probe(output)["streams"][1]["channels"], 6)
+                kept = [packet["data_hash"] for packet in audio]
+                position = source_hashes.index(kept[0])
+                self.assertEqual(kept, source_hashes[position:position + len(kept)])
+                self.assertAlmostEqual(position * .032, start, delta=.04)
+                cues = packets(output, "s:0")
+                self.assertEqual(len(cues), 2 if start == 3 else 1)
+                self.assertLess(float(cues[0]["pts_time"]), .05)
+                self.assertAlmostEqual(float(cues[-1]["pts_time"]) + float(cues[-1]["duration_time"]),
+                                       seconds, delta=.05)
+
+        # A three-second subtitle must not mask a genuinely short video track.
+        subtitle.write_text("1\n00:00:00,000 --> 00:00:03,000\npadding\n", encoding="utf-8")
+        short = self.dir / "truncated.mkv"
+        result = core.capture([core.find_tool("ffmpeg"), "-v", "error", "-i", str(output),
+                               "-i", str(subtitle), "-map", "0:v:0", "-map", "0:a:0", "-map", "1:s",
+                               "-c", "copy", str(short)])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertAlmostEqual(float(core.probe(short)["format"]["duration"]), 3, delta=.06)
+        with self.assertRaisesRegex(core.ConversionError, "视频轨时长.*预期 3.000 秒"):
+            core.validate_export(short, {**report["plan"], "expected_video_duration": 3})
+
+    def test_video_duration_tags_and_timeline_origin(self):
+        stream = {"start_time": "2.25", "tags": {"DURATION": "00:00:05.250000000"}}
+        info = {"format": {"start_time": "1.25", "duration": "20"}}
+        self.assertEqual(core._video_span(stream), 3)
+        self.assertEqual(core._video_timeline_end(info, stream), 4)
+        stream["tags"] = {"DURATION-eng": "00:00:03.000000000", "_STATISTICS_TAGS-eng": "BPS DURATION"}
+        self.assertEqual(core._video_span(stream), 3)
+        stream["tags"] = {"DURATION": "N/A"}
+        self.assertEqual(core._video_timeline_end(info, stream), 20)
+
+    def test_source_size_real_multitrack_preview(self):
+        source = self.dir / "two-audio.mkv"
+        result = core.capture([core.find_tool("ffmpeg"), "-v", "error", "-f", "lavfi", "-i",
+                               "testsrc2=s=320x180:r=24:d=10", "-f", "lavfi", "-i", "sine=d=10",
+                               "-map", "0:v", "-map", "1:a", "-map", "1:a", "-c:v", "libx264", "-crf", "18",
+                               "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
+                               "-c:a", "aac", "-b:a", "96k", str(source)])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        output = self.dir / "near-size.mkv"
+        opts = core.Options(str(source), str(output), start=1, duration=8, encoder="cpu",
+                            quality="source-size", audio_streams=[2])
+        report = core.convert(opts)
+        budget = report["plan"]["size_budget"]
+        self.assertGreater(budget["estimated_audio_bytes"], 50000)
+        self.assertLess(budget["estimated_audio_bytes"], 110000)
+        self.assertAlmostEqual(budget["target_bytes"] / source.stat().st_size, .8, delta=.005)
+        self.assertTrue(all(report["validation"]["checks"].values()))
+        self.assertEqual(report["plan"]["audio"], "copy")
+        size = report["size_result"]
+        self.assertEqual(size["actual_bytes"], output.stat().st_size)
+        self.assertTrue(.75 < size["ratio"] < 1.25, size)
+        self.assertNotIn("lossless_pixels", report["validation"])
 
     def test_lossless_roundtrip_matches_every_preencode_frame(self):
         source = self.make_source()
@@ -284,20 +377,37 @@ class ConversionTests(unittest.TestCase):
             "format": {"duration": "10.0"},
         }
 
-        def fake_detected(nvenc=False, nvenc_lossless=False, qsv=False, qsv_extbrc=False, amf=False, cpu=True):
+        def fake_detected(nvenc=False, nvenc_lossless=False, qsv=False, qsv_extbrc=False, amf=False, vulkan=False, cpu=True):
             return {
                 "cpu": {**core.ENCODER_SPECS["cpu"], "key": "cpu", "available": cpu, "lossless": cpu, "extbrc": False, "reason": ""},
                 "nvenc": {**core.ENCODER_SPECS["nvenc"], "key": "nvenc", "available": nvenc, "lossless": nvenc_lossless, "extbrc": False, "reason": "" if nvenc else "no nvenc"},
                 "qsv": {**core.ENCODER_SPECS["qsv"], "key": "qsv", "available": qsv, "lossless": False, "extbrc": qsv_extbrc, "reason": "" if qsv else "no qsv"},
                 "amf": {**core.ENCODER_SPECS["amf"], "key": "amf", "available": amf, "lossless": False, "extbrc": False, "reason": "" if amf else "no amf"},
+                "vulkan": {**core.ENCODER_SPECS["vulkan"], "key": "vulkan", "available": vulkan, "lossless": False, "extbrc": False, "reason": "" if vulkan else "no vulkan"},
             }
 
         dest = self.dir / "out.mp4"
-        all_hw = fake_detected(nvenc=True, nvenc_lossless=True, qsv=True, amf=True)
+        all_hw = fake_detected(nvenc=True, nvenc_lossless=True, qsv=True, amf=True, vulkan=True)
+        sized_info = {**fake_info, "format": {"size": "2000000", "duration": "10"},
+                      "streams": [fake_info["streams"][0], {**fake_info["streams"][1], "bit_rate": "128000"}]}
+        for encoder in ("cpu", "nvenc", "qsv", "amf", "vulkan"):
+            with self.subTest(size_encoder=encoder):
+                command, plan = core.build_command(
+                    core.Options("input.mp4", "out.mp4", encoder=encoder, quality="source-size",
+                                 start=2, duration=5, gpu_filter="off"), sized_info, dest, detected_encoders=all_hw)
+                budget = plan["size_budget"]
+                self.assertEqual(budget["target_bytes"], 1_000_000)
+                self.assertEqual(budget["estimated_audio_bytes"], 80_000)
+                self.assertEqual(int(command[command.index("-b:v") + 1]), 1_456_000)
+                self.assertFalse(plan["lossless_video"])
+                for flag in ("-global_quality", "-cq", "-crf", "-qp_i", "-qp"):
+                    self.assertNotIn(flag, command)
+                self.assertNotIn("lossless=1", " ".join(command))
         qsv_amf = fake_detected(nvenc=False, qsv=True, amf=True)
         amf_only = fake_detected(amf=True)
+        vulkan_only = fake_detected(vulkan=True)
 
-        # Priority order: auto prefers nvenc > qsv > amf > cpu.
+        # Priority order: auto prefers nvenc > qsv > amf > cpu (vulkan is explicit opt-in only).
         cmd_nv, plan_nv = core.build_command(core.Options("in.mp4", str(dest), encoder="auto"), fake_info, dest, detected_encoders=all_hw)
         self.assertEqual(plan_nv["encoder"], "nvenc")
         self.assertEqual(plan_nv["video_codec"], "hevc_nvenc")
@@ -308,23 +418,27 @@ class ConversionTests(unittest.TestCase):
         _, plan_amf_auto = core.build_command(core.Options("in.mp4", str(dest), encoder="auto"), fake_info, dest, detected_encoders=amf_only)
         self.assertEqual(plan_amf_auto["encoder"], "amf")
         self.assertEqual(plan_amf_auto["video_codec"], "hevc_amf")
+        _, plan_vk_auto = core.build_command(core.Options("in.mp4", str(dest), encoder="auto"), fake_info, dest, detected_encoders=vulkan_only)
+        self.assertEqual(plan_vk_auto["encoder"], "cpu")
 
         # Verify hardware encoding and GPU-first color processing independently.
         no_gpu_filter = dict(libplacebo_shader=False, vulkan_hwdec=False, reason="off")
         yes_gpu_filter = dict(libplacebo_shader=True, vulkan_hwdec=True, reason="")
         hevc_info = {**fake_info, "streams": [{**fake_info["streams"][0], "codec_name": "hevc"}, fake_info["streams"][1]]}
+        expected_full_threads = min(16, os.cpu_count() or 4)
         for enc_key, expected_flags in [
             ("nvenc", ["-c:v", "hevc_nvenc", "-rc", "vbr", "-cq"]),
             ("qsv", ["-c:v", "hevc_qsv", "-global_quality"]),
             ("amf", ["-c:v", "hevc_amf", "-bitdepth", "10", "-rc", "cqp"]),
         ]:
-            # H.264 takes the GPU color path with a bounded software decoder.
+            # H.264 takes the full-speed GPU color path by default; background_mode throttles to <= 4 threads.
             cmd, plan = core.build_command(core.Options("in.mp4", str(dest), encoder=enc_key, quality="standard"),
                                            fake_info, dest, detected_encoders=all_hw, gpu_filter_caps=yes_gpu_filter)
             self.assertEqual(plan["encoder"], enc_key)
             self.assertTrue(plan["gpu_filter"])
             self.assertFalse(plan["fast_hw_filter"])
             self.assertFalse(plan["vulkan_hwdec"])
+            self.assertFalse(plan["background_mode"])
             input_pos = cmd.index("-i")
             md_pos = cmd.index("-mastering_display:1")
             cl_pos = cmd.index("-content_light:1")
@@ -332,10 +446,20 @@ class ConversionTests(unittest.TestCase):
             self.assertLess(cl_pos, input_pos)
             vf = cmd[cmd.index("-vf") + 1]
             self.assertIn("custom_shader_path=balanced.hook", vf)
-            self.assertLessEqual(int(cmd[cmd.index("-threads") + 1]), 4)
+            self.assertIn("dithering=none", vf)
+            self.assertIn("upscaler=bilinear:downscaler=bilinear:", vf)
+            self.assertEqual(int(cmd[cmd.index("-threads") + 1]), expected_full_threads)
             self.assertNotIn("-hwaccel", cmd)
             for flag in expected_flags:
                 self.assertIn(flag, cmd)
+
+            cmd_bg, plan_bg = core.build_command(
+                core.Options("in.mp4", str(dest), encoder=enc_key, quality="standard", background_mode=True),
+                fake_info, dest, detected_encoders=all_hw, gpu_filter_caps=yes_gpu_filter,
+            )
+            self.assertTrue(plan_bg["background_mode"])
+            self.assertLessEqual(int(cmd_bg[cmd_bg.index("-threads") + 1]), 4)
+            self.assertLessEqual(int(cmd_bg[cmd_bg.index("-filter_threads") + 1]), 4)
 
             # Opt-in gpu_filter="on" selects libplacebo GPU shader; Vulkan hwdec enabled for HEVC/AV1 only (not H.264).
             cmd_g_h264, plan_g_h264 = core.build_command(
@@ -365,8 +489,24 @@ class ConversionTests(unittest.TestCase):
             self.assertFalse(plan_fallback["gpu_filter"])
             self.assertTrue(plan_fallback["fast_hw_filter"])
             self.assertEqual(plan_fallback["encoder"], enc_key)
-            self.assertLessEqual(int(fallback[fallback.index("-filter_threads") + 1]), 4)
+            self.assertEqual(int(fallback[fallback.index("-filter_threads") + 1]), expected_full_threads)
             self.assertIn("d=ordered", fallback[fallback.index("-vf") + 1])
+
+        # Explicit Vulkan zero-copy encoder uses full-VRAM libplacebo(format=p010) + hevc_vulkan + VUI BSF.
+        cmd_vk, plan_vk = core.build_command(
+            core.Options("in.mp4", str(dest), encoder="vulkan", quality="fast"),
+            fake_info, dest, detected_encoders=all_hw, gpu_filter_caps=yes_gpu_filter,
+        )
+        self.assertEqual(plan_vk["encoder"], "vulkan")
+        self.assertEqual(plan_vk["video_codec"], "hevc_vulkan")
+        self.assertTrue(plan_vk["vulkan_zero_copy"])
+        self.assertTrue(plan_vk["vulkan_hwdec"])
+        self.assertIn("-filter_hw_device", cmd_vk)
+        self.assertIn("-hwaccel_device", cmd_vk)
+        self.assertIn("format=p010:", cmd_vk[cmd_vk.index("-vf") + 1])
+        self.assertEqual(cmd_vk[cmd_vk.index("-bsf:v") + 1], core.VULKAN_HDR10_METADATA_BSF)
+        self.assertEqual(cmd_vk[cmd_vk.index("-async_depth") + 1], "4")
+        self.assertEqual(cmd_vk[cmd_vk.index("-qp") + 1], "25")
 
         for style, shader in (("balanced", "balanced.hook"), ("natural", "natural.hook"), ("vivid", "vivid.hook")):
             cmd_st, plan_st = core.build_command(core.Options("in.mp4", str(dest), encoder="nvenc", hdr_style=style, gpu_filter="on"),
@@ -399,13 +539,14 @@ class ConversionTests(unittest.TestCase):
         self.assertEqual(plan_nv_mp["preset"], "p7")
         self.assertEqual(cmd_nv_mp[cmd_nv_mp.index("-multipass") + 1], "qres")
 
-        # QSV uses calibrated ICQ (23/21/19) and enables ExtBRC/MBBRC only when probed supported.
-        for q_tier, expected_icq in (("fast", "23"), ("standard", "21"), ("fine", "19")):
+        # QSV fast uses veryfast with NO ExtBRC for max 4K throughput; standard/fine enable ExtBRC when supported.
+        for q_tier, expected_icq, expected_preset in (("fast", "23", "veryfast"), ("standard", "21", "medium"), ("fine", "19", "slow")):
             cmd_qsv_no_ext, plan_qsv_no_ext = core.build_command(
                 core.Options("in.mp4", str(dest), encoder="qsv", quality=q_tier),
                 fake_info, dest, detected_encoders=all_hw, gpu_filter_caps=no_gpu_filter,
             )
             self.assertEqual(cmd_qsv_no_ext[cmd_qsv_no_ext.index("-global_quality") + 1], expected_icq)
+            self.assertEqual(cmd_qsv_no_ext[cmd_qsv_no_ext.index("-preset") + 1], expected_preset)
             self.assertFalse(plan_qsv_no_ext["qsv_extbrc"])
             self.assertNotIn("-extbrc", cmd_qsv_no_ext)
 
@@ -415,9 +556,13 @@ class ConversionTests(unittest.TestCase):
                 fake_info, dest, detected_encoders=all_hw_ext, gpu_filter_caps=no_gpu_filter,
             )
             self.assertEqual(cmd_qsv_ext[cmd_qsv_ext.index("-global_quality") + 1], expected_icq)
-            self.assertTrue(plan_qsv_ext["qsv_extbrc"])
-            for flag in ("-extbrc", "-mbbrc", "-adaptive_i", "-adaptive_b"):
-                self.assertEqual(cmd_qsv_ext[cmd_qsv_ext.index(flag) + 1], "1")
+            if q_tier == "fast":
+                self.assertFalse(plan_qsv_ext["qsv_extbrc"])
+                self.assertNotIn("-extbrc", cmd_qsv_ext)
+            else:
+                self.assertTrue(plan_qsv_ext["qsv_extbrc"])
+                for flag in ("-extbrc", "-mbbrc", "-adaptive_i", "-adaptive_b"):
+                    self.assertEqual(cmd_qsv_ext[cmd_qsv_ext.index(flag) + 1], "1")
 
         # Unsupported codec for Vulkan Video (e.g. ffv1) keeps GPU shader when gpu_filter="on" but skips -hwaccel vulkan.
         ffv1_info = {**fake_info, "streams": [{**fake_info["streams"][0], "codec_name": "ffv1", "pix_fmt": "yuv444p10le"}, fake_info["streams"][1]]}
@@ -470,7 +615,7 @@ class ConversionTests(unittest.TestCase):
     def test_real_hardware_encoder_conversion_and_lossless(self):
         core.clear_encoder_cache()
         detected = core.detect_encoders(force=True)
-        self.assertEqual(set(detected.keys()), {"cpu", "nvenc", "qsv", "amf"})
+        self.assertEqual(set(detected.keys()), {"cpu", "nvenc", "qsv", "amf", "vulkan"})
         for key, item in detected.items():
             self.assertIn("available", item)
             self.assertIn("lossless", item)
@@ -527,6 +672,20 @@ class ConversionTests(unittest.TestCase):
             self.assertEqual(res_ll["plan"]["encoder"], hw_key)
             self.assertTrue(res_ll["validation"]["lossless_pixels"]["all_frames_equal"])
             self.assertEqual(res_ll["validation"]["lossless_pixels"]["frames_compared"], 30)
+
+        if detected["vulkan"]["available"]:
+            vk_out = self.dir / "Vulkan零拷贝.mp4"
+            res_vk = core.convert(core.Options(str(source), str(vk_out), quality="fast", encoder="vulkan"))
+            self.assertEqual(res_vk["plan"]["encoder"], "vulkan")
+            self.assertEqual(res_vk["plan"]["video_codec"], "hevc_vulkan")
+            self.assertTrue(res_vk["plan"]["vulkan_zero_copy"])
+            self.assertTrue(all(res_vk["validation"]["checks"].values()))
+
+            vk_sized = self.dir / "Vulkan近原片.mkv"
+            res_vk_sz = core.convert(core.Options(str(source), str(vk_sized), quality="source-size", encoder="vulkan"))
+            self.assertEqual(res_vk_sz["plan"]["encoder"], "vulkan")
+            self.assertIn("size_result", res_vk_sz)
+            self.assertTrue(all(res_vk_sz["validation"]["checks"].values()))
 
     def _build_rpu_nal(self, profile="8.1"):
         bits = []
@@ -1556,6 +1715,210 @@ class ConversionTests(unittest.TestCase):
             core.trigger_power_action("shutdown")
             mock_popen.assert_called_once()
             self.assertIn("shutdown", mock_popen.call_args[0][0][0])
+
+    def test_custom_curve_sliders_monotonicity_gpu_parity_and_gui_panel(self):
+        import app as gui_app
+        import tkinter as tk
+
+        # 1. Verify strict zero-trough monotonicity across slider range extremes.
+        for style in ("balanced", "natural"):
+            for gamma in (2.00, 2.20, 2.50):
+                for base in (140.0, 235.0, 300.0):
+                    for peak in (400.0, 1000.0, 1500.0):
+                        cp = core.resolve_curve_params(style, gamma=gamma, base_nits=base, peak_nits=peak)
+                        ys = [i / 200.0 for i in range(201)]
+                        ls = [core.colorimetric_target_nits(y, cp) for y in ys]
+                        self.assertEqual(ls[0], 0.0)
+                        self.assertAlmostEqual(ls[-1], cp["peak_nits"], delta=1e-6)
+                        for i in range(len(ls) - 1):
+                            self.assertGreater(ls[i + 1], ls[i], (style, gamma, base, peak, i))
+
+        # 2. Real conversion with custom curve parameters (Gamma 2.10, base 260, peak 1200) on CPU LUT & GPU shader.
+        ffmpeg = core.find_tool("ffmpeg")
+        src = self.dir / "custom_curve_src.mp4"
+        r = core.capture([
+            ffmpeg, "-y", "-v", "error", "-f", "lavfi", "-i", "color=c=0xdddddd:s=256x144:r=25:d=0.4",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv",
+            str(src),
+        ])
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+        out_cpu = self.dir / "custom_1200_cpu.mp4"
+        res_cpu = core.convert(core.Options(
+            str(src), str(out_cpu), quality="fast", encoder="cpu", hdr_style="balanced",
+            curve_gamma=2.10, curve_base_nits=260.0, curve_peak_nits=1200.0,
+        ))
+        self.assertTrue(all(res_cpu["validation"]["checks"].values()))
+        self.assertTrue(res_cpu["plan"]["curve_params"]["customized"])
+        self.assertEqual(res_cpu["plan"]["nominal_peak_nits"], 1200)
+        self.assertIn("L(12000000,1)", res_cpu["plan"]["mastering_display"])
+        cll = next(s for s in res_cpu["validation"]["first_frame_side_data"]
+                   if s.get("side_data_type") == "Content light level metadata")
+        self.assertEqual(cll["max_content"], 1200)
+
+        gpu_caps = core.detect_gpu_filter()
+        detected = core.detect_encoders()
+        if gpu_caps.get("libplacebo_shader") and any(detected[k]["available"] for k in core.HARDWARE_PRIORITY):
+            out_gpu = self.dir / "custom_1200_gpu.mp4"
+            res_gpu = core.convert(core.Options(
+                str(src), str(out_gpu), quality="standard", encoder="auto", hdr_style="balanced",
+                curve_gamma=2.10, curve_base_nits=260.0, curve_peak_nits=1200.0,
+            ))
+            self.assertTrue(res_gpu["plan"]["gpu_filter"])
+            self.assertTrue(all(res_gpu["validation"]["checks"].values()))
+            cll_g = next(s for s in res_gpu["validation"]["first_frame_side_data"]
+                         if s.get("side_data_type") == "Content light level metadata")
+            self.assertEqual(cll_g["max_content"], 1200)
+
+            def center_y10(p: Path) -> int:
+                raw = subprocess.run(
+                    [ffmpeg, "-hide_banner", "-v", "error", "-i", str(p), "-frames:v", "1",
+                     "-pix_fmt", "yuv420p10le", "-f", "rawvideo", "pipe:1"],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=core.CREATE_NO_WINDOW,
+                )
+                self.assertEqual(raw.returncode, 0, raw.stderr)
+                return struct.unpack(f"<{256 * 144}H", raw.stdout[:256 * 144 * 2])[256 * 72 + 128]
+
+            self.assertLessEqual(abs(center_y10(out_gpu) - center_y10(out_cpu)), 4)
+
+        # 3. GUI collapsible curve/RTX panel state transitions.
+        root = tk.Tk()
+        self.addCleanup(root.destroy)
+        root.attributes("-alpha", 0)
+        with patch.object(gui_app.App, "detect_encoders_async"):
+            app = gui_app.App(root)
+        self.assertFalse(app.advanced_expanded)
+        self.assertEqual(app._current_curve_overrides(), (None, None, None))
+        app.toggle_advanced_panel()
+        self.assertTrue(app.advanced_expanded)
+        app._on_peak_slider(1200.0)
+        self.assertEqual(app._current_curve_overrides(), (None, None, 1200.0))
+        self.assertIn("1200", app.curve_summary_text.get())
+        app.hdr_style.set("柔和暗室保护（450 nit）")
+        app._on_style_selected()
+        self.assertEqual(app._current_curve_overrides(), (None, None, None))
+        self.assertAlmostEqual(app.curve_peak_nits.get(), 450.0)
+        app.hdr_style.set("NVIDIA RTX AI HDR（外置引擎）")
+        app._on_style_selected()
+        self.assertEqual(str(app.encoder_combo.cget("state")), "disabled")
+        self.assertEqual(str(app.resolution_combo.cget("state")), "disabled")
+        app.hdr_style.set("影院均衡高光（推荐电影·1000 nit）")
+        app._on_style_selected()
+        self.assertEqual(str(app.encoder_combo.cget("state")), "readonly")
+        self.assertEqual(str(app.resolution_combo.cget("state")), "readonly")
+
+    def test_rtx_hdr_detection_command_builder_and_end_to_end_remux(self):
+        fake_root = self.dir / "fake_app"
+        fake_bin = fake_root / "bin"
+        fake_bin.mkdir(parents=True)
+        fake_nvenc_ok = {"nvenc": {"available": True}, "cpu": {"available": True}}
+        fake_nvenc_no = {"nvenc": {"available": False}, "cpu": {"available": True}}
+
+        # 1. Missing both exe and dll
+        with patch.object(core, "app_dir", return_value=fake_root), patch.object(core.shutil, "which", return_value=None):
+            core.clear_rtx_hdr_cache()
+            r0 = core.detect_rtx_hdr_engine(force=True, detected_encoders=fake_nvenc_ok)
+            self.assertFalse(r0["available"])
+            self.assertIn("RTXVideoProcessor.exe", r0["reason"])
+
+            # 2. Exe present but nvngx_truehdr.dll missing
+            fake_exe = fake_bin / "RTXVideoProcessor.exe"
+            fake_exe.write_bytes(b"stub")
+            r1 = core.detect_rtx_hdr_engine(force=True, detected_encoders=fake_nvenc_ok)
+            self.assertFalse(r1["available"])
+            self.assertIn("nvngx_truehdr.dll", r1["reason"])
+
+            # 3. Both present, no NVIDIA GPU -> still unavailable with clear hardware message
+            fake_dll = fake_bin / "nvngx_truehdr.dll"
+            fake_dll.write_bytes(b"stub")
+            r2 = core.detect_rtx_hdr_engine(force=True, detected_encoders=fake_nvenc_no)
+            self.assertFalse(r2["available"])
+            self.assertIn("RTX 20/30/40/50", r2["reason"])
+
+            # 4. Both present + NVENC available -> ready!
+            r3 = core.detect_rtx_hdr_engine(force=True, detected_encoders=fake_nvenc_ok)
+            self.assertTrue(r3["available"])
+            self.assertEqual(Path(r3["exe_path"]), fake_exe)
+            self.assertEqual(Path(r3["dll_path"]), fake_dll)
+
+        # 5. CLI flag builder for constqp and source-size VBR (Mbps)
+        cmd_std = core.build_rtx_hdr_command(
+            core.Options("in.mp4", "out.mp4", quality="standard", hdr_style="rtx_hdr",
+                         rtx_max_luminance=1200, rtx_middle_gray=30, rtx_contrast=140, rtx_saturation=110),
+            str(fake_exe), "in.mp4", "raw.mp4",
+        )
+        self.assertIn("--no-vsr", cmd_std)
+        self.assertEqual(cmd_std[cmd_std.index("--thdr-max-luminance") + 1], "1200")
+        self.assertEqual(cmd_std[cmd_std.index("--thdr-middle-gray") + 1], "30")
+        self.assertEqual(cmd_std[cmd_std.index("--thdr-contrast") + 1], "140")
+        self.assertEqual(cmd_std[cmd_std.index("--thdr-saturation") + 1], "110")
+        self.assertEqual(cmd_std[cmd_std.index("--nvenc-rc") + 1], "constqp")
+        self.assertEqual(cmd_std[cmd_std.index("--nvenc-qp") + 1], "23")
+
+        cmd_sz = core.build_rtx_hdr_command(
+            core.Options("in.mp4", "out.mp4", quality="source-size", hdr_style="rtx_hdr"),
+            str(fake_exe), "in.mp4", "raw.mp4", target_bps=8_500_000,
+        )
+        self.assertEqual(cmd_sz[cmd_sz.index("--nvenc-rc") + 1], "vbr")
+        self.assertEqual(cmd_sz[cmd_sz.index("--nvenc-bitrate") + 1], "8.50")
+
+        # 6. End-to-end mocked RTXVideoProcessor pipeline -> FFmpeg remux with audio + subtitle + HDR10 metadata validation.
+        ffmpeg = core.find_tool("ffmpeg")
+        srt = self.dir / "rtx_sub.srt"
+        srt.write_text("1\n00:00:00,000 --> 00:00:00,500\nRTX AI Test\n", encoding="utf-8")
+        src = self.dir / "rtx_src.mkv"
+        r = core.capture([
+            ffmpeg, "-y", "-v", "error",
+            "-f", "lavfi", "-i", "testsrc2=s=256x144:r=25:d=0.8",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=0.8",
+            "-i", str(srt),
+            "-map", "0:v:0", "-map", "1:a:0", "-map", "2:s:0",
+            "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+            "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709", "-color_range", "tv",
+            "-c:a", "aac", "-ar", "48000", "-ac", "2", "-c:s", "srt", str(src),
+        ])
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+        # Mock RTX worker script writes a bare 10-bit HEVC stream without HDR10 metadata (testing our remuxer's metadata injection).
+        mock_worker = self.dir / "mock_rtx.py"
+        mock_worker.write_text(
+            "import subprocess, sys\n"
+            "ff, src, dst = sys.argv[1], sys.argv[2], sys.argv[3]\n"
+            "print('Progress: 50.0%', flush=True)\n"
+            "r = subprocess.run([ff, '-hide_banner', '-y', '-v', 'error', '-i', src, '-an', '-sn',\n"
+            "    '-c:v', 'libx265', '-preset', 'ultrafast', '-profile:v', 'main10', '-pix_fmt', 'yuv420p10le', dst])\n"
+            "print('Progress: 100.0%', flush=True)\n"
+            "raise SystemExit(r.returncode)\n",
+            encoding="utf-8",
+        )
+
+        def fake_build_rtx_cmd(_opts, _exe, inp, outp, target_bps=None):
+            return [sys.executable, str(mock_worker), ffmpeg, inp, outp]
+
+        out_mkv = self.dir / "rtx_out.mkv"
+        rtx_ready = dict(available=True, exe_path=str(fake_exe), dll_path=str(fake_dll),
+                         dll_found=True, nvenc_available=True, bin_dir=str(fake_bin), reason="")
+        events = []
+        with patch.object(core, "detect_rtx_hdr_engine", return_value=rtx_ready), \
+             patch.object(core, "build_rtx_hdr_command", side_effect=fake_build_rtx_cmd):
+            res = core.convert(
+                core.Options(str(src), str(out_mkv), quality="source-size", hdr_style="rtx_hdr",
+                             rtx_max_luminance=1200, rtx_middle_gray=28, rtx_contrast=135, rtx_saturation=105),
+                callback=events.append,
+            )
+        self.assertEqual(res["hdr_style"], "rtx_hdr")
+        self.assertEqual(res["encoder"], "rtx_hdr")
+        self.assertEqual(res["algorithm"], core.RTX_HDR_ALGORITHM_ID)
+        self.assertTrue(all(res["validation"]["checks"].values()))
+        self.assertIn("size_result", res)
+        cll_rtx = next(s for s in res["validation"]["first_frame_side_data"]
+                       if s.get("side_data_type") == "Content light level metadata")
+        self.assertEqual(cll_rtx["max_content"], 1200)
+        probed_rtx = core.probe(out_mkv)
+        self.assertEqual(len([s for s in probed_rtx["streams"] if s["codec_type"] == "audio"]), 1)
+        self.assertEqual(len([s for s in probed_rtx["streams"] if s["codec_type"] == "subtitle"]), 1)
+        self.assertTrue(out_mkv.with_suffix(".hdr.json").is_file())
 
 
 if __name__ == "__main__":

@@ -1,5 +1,24 @@
 # 更新记录
 
+## 1.7.0 — 2026-12-09
+
+- **全平台转码提速解锁 + 可选「后台低占用模式」**：
+  - 移除了 v1.6.1 自动路径下默认限制 4 线程的节流策略（改为高阶面板内可选勾选的 **后台低占用模式** / `--background`），恢复全线程软件解码与滤镜吞吐；
+  - 轻量化 `libplacebo` 有损管线：不缩放时采用双线性采样（`upscaler=bilinear:downscaler=bilinear`）并关闭冗余抖动（`dithering=none`，实测与 CPU 参考 10-bit 像素差仍 ≤ 4/1023），RTX 4060 实测 4K25 快速档提速至 **2.47×（HEVC）/ 1.87×（H.264）**；
+  - 优化 Intel QSV 快速试转档：切换为 `-preset veryfast` 并跳过耗时的 `-extbrc / -mbbrc`（仅在标准／精细／近原片大小档开启 `ExtBRC`），提升 Intel 核显与 Arc 独显的快速档吞吐。
+- **新增 Vulkan 全显存零拷贝硬件编码（`hevc_vulkan`，实验）**：
+  - 编码器列表新增 **Vulkan 全显存零拷贝 (实验)**（CLI：`--encoder vulkan`），在支持 Vulkan Video 10-bit HEVC 的显卡上自动启用 `Vulkan 硬解 → libplacebo 显存着色器 (format=p010) → hevc_vulkan` 全显存零拷贝管线，并自动附加 `hevc_metadata` 比特流滤镜写入完整 BT.2020 / PQ / Limited VUI 标记（RTX 4060 实测 4K25 H.264 / HEVC 均达 ~2.0× 且 10/10 HDR10 校验全通过；保持手动选用不影响默认自动优先级）。
+- **恢复并强化零凹陷 1000 nit 曲线 + 折叠式 3 滑块曲线微调**：
+  - 保留并坚持 v1.6.1 实测口碑最好的纯单调零凹陷 `1000 nit` 曲线（`Gamma 2.2`、基准 `235 nit`、拐点 `0.58`、指数 `2.5`、`49³` LUT 误差 `< 1 nit`），拒绝中间段发平的 Hermite 折衷；
+  - 新增默认折叠的 **「曲线微调 / 高级」** 面板：面向普通用户零干扰，进阶用户可自由微调 **暗部通透 Gamma (`2.00–2.50`)**、**基准亮度 (`140–300 nit`)** 与 **峰值高光 (`400–1500 nit`)**，任意组合均严格保持纯黑 `0 nit` 与全区间单调递增，GPU 着色器与 CPU 3D LUT 同步联动并自动更新 `MaxCLL/MaxFALL` 与 Mastering Display 元数据（CLI：`--gamma` / `--base-nits` / `--peak-nits`）。
+- **新增「接近原片大小（有损）」编码档位 + 体积占比汇报**：
+  - 合并并完善 `source-size` 码率预算档位：自动按原文件大小、所选音轨与字幕体积（以及试转片段时长比例）分配目标视频码率，支持 CPU、NVENC、QSV、AMF、Vulkan 及 RTX AI HDR 全部编码器，并在完成栏与 `.hdr.json` 报告中展示目标体积、实际体积与占比。
+- **新增可选外置「NVIDIA RTX AI HDR（TrueHDR）」AI 引擎管线**：
+  - 风格下拉新增 **NVIDIA RTX AI HDR（外置引擎）**（CLI：`--style rtx_hdr` / `--list-rtx-hdr`）：自动检测 `bin/` 目录下的 `RTXVideoProcessor.exe` 与 NVIDIA 官方 `nvngx_truehdr.dll`，支持通过 RTX Tensor Core 执行逐帧 AI 反色调映射，提供 4 项官方参数滑块（峰值亮度 / 中灰 / 对比度 / 饱和度）及内置 **配置指引…** 弹窗（一键打开 `bin` 文件夹与重新检测），并由 FFmpeg 自动封包原片多音轨、内嵌字幕与完整 HDR10 静态元数据（支持试转截取、暂停/继续与 `source-size`）。
+- **MKV 片段试转精准视频时间戳校验与直拷轨道裁剪**：
+  - 修复长 GOP MKV 中段试转偶发「输出验证未通过：duration」的问题：直接按视频包真实呈现时间跨度校验，并在 MKV 试转时通过 `noise` / `setts` 比特流滤镜自动裁剪超出试转边界的直拷音轨与字幕时间区间。
+- 集成测试扩展至 **33 项**：新增自定义曲线单调性与 GPU/CPU 一致性、Vulkan 全显存零拷贝真实编码、`source-size` 预算与实转、MKV 中段试转时间戳与轨道裁剪、以及外置 RTX AI HDR 探测与端到端封包全套验证。
+
 ## 1.6.1 — 2026-11-24
 
 - 普通 SDR 显卡有损转换默认优先用 GPU 做色彩转换。H.264 保留软件解码以规避部分 Windows 驱动的卡顿。自动模式下，软件解码和滤镜各使用最多四个线程。命令行可用 `--gpu-filter simd` 选择高速 CPU 滤镜搭配显卡编码。

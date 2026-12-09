@@ -31,7 +31,7 @@ import uuid
 from fractions import Fraction
 from typing import Callable
 
-VERSION = "1.6.1"
+VERSION = "1.7.0"
 SUPPORTED_OUTPUT_CONTAINERS = (".mp4", ".mkv")
 MP4_COPY_AUDIO_CODECS = frozenset({"aac", "ac3", "eac3", "dts", "flac", "alac", "mp3", "opus"})
 MP4_TEXT_SUBTITLE_CODECS = frozenset({"subrip", "srt", "ass", "ssa", "webvtt", "mov_text", "text"})
@@ -42,6 +42,7 @@ C1, C2, C3 = 3424 / 4096, 2413 / 128, 2392 / 128
 ALGORITHM_ID = "Fixed logarithmic SDR-to-PQ tone expansion with chroma gain 0.56"
 BALANCED_ALGORITHM_ID = "Colorimetric Gamma 2.2 linear BT.709-to-BT.2020 luminance-preserving zero-trough highlight-protected SDR-to-PQ expansion (1000 nits peak)"
 NATURAL_ALGORITHM_ID = "Colorimetric BT.1886 linear BT.709-to-BT.2020 luminance-preserving highlight-protected SDR-to-PQ expansion (450 nits peak)"
+RTX_HDR_ALGORITHM_ID = "NVIDIA RTX Video HDR (TrueHDR AI Tensor Core SDR-to-PQ tone expansion)"
 DV_STRIP_ALGORITHM_ID = "Lossless Dolby Vision RPU/EL strip preserving native 10-bit HDR10 base layer"
 DV_REENCODE_ALGORITHM_ID = "Dolby Vision to HDR10 conversion via libplacebo (apply_dolbyvision=true)"
 MASTERING_DISPLAY = "G(8500,39850)B(6550,2300)R(35400,14600)WP(15635,16450)L(10000000,1)"
@@ -62,16 +63,20 @@ NATURAL_PEAK_NITS = 450.0
 NATURAL_LUT_SIZE = 49
 STYLE_LUT_NAMES = {"balanced": "balanced.cube", "natural": "natural.cube", "vivid": "tone.cube"}
 STYLE_SHADER_NAMES = {"balanced": "balanced.hook", "natural": "natural.hook", "vivid": "vivid.hook"}
+ALL_HDR_STYLES = ("balanced", "natural", "vivid", "rtx_hdr")
+VULKAN_HDR10_METADATA_BSF = "hevc_metadata=colour_primaries=9:transfer_characteristics=16:matrix_coefficients=9:video_full_range_flag=0"
 M_BT709_TO_BT2020 = (
     (0.6274040, 0.3292820, 0.0433136),
     (0.0690970, 0.9195400, 0.0113612),
     (0.0163916, 0.0880132, 0.8955950),
 )
 Y_BT2020 = (0.2627, 0.6780, 0.0593)
-_NATURAL_LUT_CACHE: dict[tuple[str, int], str] = {}
+_NATURAL_LUT_CACHE: dict[tuple, str] = {}
 _NATURAL_LUT_LOCK = threading.Lock()
 _GPU_FILTER_CACHE: dict[str, dict] = {}
 _GPU_FILTER_CACHE_LOCK = threading.Lock()
+_RTX_HDR_CACHE: dict[str, dict] = {}
+_RTX_HDR_CACHE_LOCK = threading.Lock()
 PRIMARY_TO_BT2020 = {
     "bt709": M_BT709_TO_BT2020,
     "smpte170m": (
@@ -89,6 +94,7 @@ HW_MIN_WIDTH = 160
 HW_MIN_HEIGHT = 128
 HW_MAX_DIM = 8192
 HARDWARE_PRIORITY = ("nvenc", "qsv", "amf")
+ALL_HARDWARE_ENCODERS = ("nvenc", "qsv", "amf", "vulkan")
 ENCODER_SPECS = {
     "cpu": {
         "codec": "libx265",
@@ -115,6 +121,13 @@ ENCODER_SPECS = {
         "codec": "hevc_amf",
         "label": "AMD 显卡加速 (AMF)",
         "short_label": "AMD AMF",
+        "hardware": True,
+        "supports_lossless": False,
+    },
+    "vulkan": {
+        "codec": "hevc_vulkan",
+        "label": "Vulkan 全显存零拷贝编码 (实验)",
+        "short_label": "Vulkan HEVC",
         "hardware": True,
         "supports_lossless": False,
     },
@@ -275,6 +288,35 @@ def _known_duration(*values) -> float:
         if number is not None and number > 0:
             return number
     return 0.0
+
+
+def _video_span(video: dict) -> float:
+    """Duration of the video track itself, when the header provides it."""
+    seconds = _known_duration(video.get("duration"))
+    if seconds:
+        return seconds
+    tags = {key.upper(): val for key, val in video.get("tags", {}).items()}
+    stamp = tags.get("DURATION") or tags.get("DURATION-ENG")
+    match = re.fullmatch(r"(\d+):([0-5]\d):([0-5]\d(?:\.\d+)?)", str(stamp))
+    if not match:
+        return 0.0
+    seconds = int(match[1]) * 3600 + int(match[2]) * 60 + float(match[3])
+    if not any(key.startswith("_STATISTICS_") for key in tags):
+        seconds -= _finite_number(video.get("start_time")) or 0.0
+    return max(0.0, seconds)
+
+
+def _video_offset(info: dict, video: dict) -> float:
+    start = _finite_number(video.get("start_time"))
+    origin = _finite_number(info.get("format", {}).get("start_time")) or 0.0
+    return max(0.0, start - origin) if start is not None else 0.0
+
+
+def _video_timeline_end(info: dict, video: dict) -> float:
+    span = _video_span(video)
+    if span:
+        return _video_offset(info, video) + span
+    return _known_duration(info.get("format", {}).get("duration"))
 
 
 def _positive_ratio(value, default=1.0) -> float:
@@ -613,7 +655,7 @@ def dv_properties(info: dict, dv: dict, strip: bool) -> dict:
     if not strip and abs(rotation) % 180 == 90:
         width, height, sar = height, width, 1 / sar
     fps = _positive_ratio(v.get("avg_frame_rate"), _positive_ratio(v.get("r_frame_rate"), 25.0))
-    duration = _known_duration(v.get("duration"), info.get("format", {}).get("duration"))
+    duration = _video_timeline_end(info, v)
     color_range = "full" if v.get("color_range") == "pc" else ("limited" if v.get("color_range") == "tv" else "unknown")
     return dict(
         width=width, height=height, sar=sar, fps=fps or 25, duration=duration,
@@ -878,7 +920,7 @@ def hdr_copy_properties(info: dict) -> dict:
         raise ConversionError("画面直拷目前支持 HEVC 10-bit、PQ／BT.2020 的 HDR 文件，例如本工具先前导出的文件。")
     fps = _positive_ratio(v.get("avg_frame_rate"), _positive_ratio(v.get("r_frame_rate"), 25.0))
     return dict(width=v["width"], height=v["height"], sar=1.0, fps=fps or 25,
-                duration=_known_duration(v.get("duration"), info.get("format", {}).get("duration")),
+                duration=_video_timeline_end(info, v),
                 matrix=v["color_space"], transfer=v["color_transfer"], primaries=v["color_primaries"],
                 range="limited", guessed=[], stream_index=v["index"], pixel_format=v["pix_fmt"])
 
@@ -928,7 +970,7 @@ def source_properties(info: dict) -> dict:
     if abs(rotation) % 180 == 90:
         width, height, sar = height, width, 1 / sar
     fps = _positive_ratio(v.get("avg_frame_rate"), _positive_ratio(v.get("r_frame_rate"), 25.0))
-    duration = _known_duration(v.get("duration"), info.get("format", {}).get("duration"))
+    duration = _video_timeline_end(info, v)
     return dict(width=width, height=height, sar=sar, fps=fps or 25, duration=duration,
                 matrix=matrix, primaries=primaries, transfer=trc, range=range_,
                 guessed=guessed, stream_index=v["index"], pixel_format=pix_fmt,
@@ -942,6 +984,68 @@ def dimensions(p: dict, resolution="original") -> tuple[int, int]:
         ratio = target / min(w, h)
         w, h = w * ratio, h * ratio
     return max(2, round(w / 2) * 2), max(2, round(h / 2) * 2)
+
+
+def resolve_curve_params(style: str, gamma: float | None = None,
+                         base_nits: float | None = None,
+                         peak_nits: float | None = None) -> dict:
+    """Resolve zero-trough monotonic SDR->HDR colorimetric curve parameters with optional user overrides."""
+    if style == "balanced":
+        def_g, def_b, def_p, knee, power, def_cll = (
+            BALANCED_GAMMA, BALANCED_BASE_NITS, BALANCED_PEAK_NITS,
+            BALANCED_KNEE, BALANCED_POWER, BALANCED_CONTENT_LIGHT,
+        )
+    elif style == "natural":
+        def_g, def_b, def_p, knee, power, def_cll = (
+            NATURAL_GAMMA, NATURAL_BASE_NITS, NATURAL_PEAK_NITS,
+            NATURAL_KNEE, 2.0, NATURAL_CONTENT_LIGHT,
+        )
+    else:
+        raise ConversionError("未知的 HDR 风格设置。")
+
+    g = def_g if gamma is None else max(2.00, min(2.50, round(float(gamma), 2)))
+    b = def_b if base_nits is None else max(140.0, min(300.0, round(float(base_nits), 1)))
+    p = def_p if peak_nits is None else max(400.0, min(1500.0, round(float(peak_nits), 1)))
+    if p < b + 100.0:
+        p = round(b + 100.0, 1)
+    customized = (abs(g - def_g) > 1e-6 or abs(b - def_b) > 1e-6 or abs(p - def_p) > 1e-6)
+    boost = p - b
+    peak_int = int(round(p))
+    if customized:
+        fall_int = int(round(max(160.0, min(p, b * 1.1))))
+        content_light = f"{peak_int},{fall_int}"
+    else:
+        content_light = def_cll
+    mastering_display = (
+        f"G(8500,39850)B(6550,2300)R(35400,14600)WP(15635,16450)L({peak_int * 10000},1)"
+        if peak_int > 1000 else MASTERING_DISPLAY
+    )
+    return dict(
+        style=style,
+        gamma=g,
+        base_nits=b,
+        peak_nits=p,
+        knee=knee,
+        power=power,
+        boost_nits=boost,
+        customized=customized,
+        content_light=content_light,
+        mastering_display=mastering_display,
+        peak_int=peak_int,
+    )
+
+
+def colorimetric_target_nits(y: float, params: dict) -> float:
+    """Strictly monotonic zero-trough SDR->HDR target luminance (nits) for any valid curve params."""
+    y = max(0.0, y)
+    knee = params["knee"]
+    base = params["base_nits"]
+    if y <= knee:
+        return base * y
+    if y <= 1.0:
+        t = (y - knee) / (1.0 - knee)
+        return base * y + params["boost_nits"] * (t ** params["power"])
+    return params["peak_nits"]
 
 
 def balanced_target_nits(y: float) -> float:
@@ -995,31 +1099,34 @@ def natural_reference_rgb(rgb: tuple[float, float, float]) -> tuple[float, float
     return _colorimetric_reference_rgb(rgb, natural_target_nits, NATURAL_PEAK_NITS, gamma=NATURAL_GAMMA)
 
 
-def _write_colorimetric_lut(path: Path, style: str, size: int = NATURAL_LUT_SIZE):
-    """Write a cached 49^3 tetrahedral 3D LUT for balanced or natural HDR10."""
-    cache_key = (style, size)
+def _write_colorimetric_lut(path: Path, style: str, size: int = NATURAL_LUT_SIZE,
+                            curve_params: dict | None = None):
+    """Write a cached 49^3 tetrahedral 3D LUT for balanced or natural HDR10 (with optional overrides)."""
+    params = curve_params if curve_params is not None else resolve_curve_params(style)
+    cache_key = (
+        params["style"], size, params["gamma"], params["base_nits"],
+        params["peak_nits"], params["knee"], params["power"],
+    )
     with _NATURAL_LUT_LOCK:
         cached = _NATURAL_LUT_CACHE.get(cache_key)
     if cached is None:
-        is_balanced = style == "balanced"
-        if not is_balanced and style != "natural":
-            raise ConversionError("未知的 HDR 风格设置。")
         inv = 1.0 / (size - 1)
-        gamma = BALANCED_GAMMA if is_balanced else NATURAL_GAMMA
+        gamma = params["gamma"]
         pow_tbl = [(i * inv) ** gamma for i in range(size)]
         m00, m01, m02 = M_BT709_TO_BT2020[0]
         m10, m11, m12 = M_BT709_TO_BT2020[1]
         m20, m21, m22 = M_BT709_TO_BT2020[2]
         yr, yg, yb = Y_BT2020
-        cap = BALANCED_PEAK_NITS if is_balanced else NATURAL_PEAK_NITS
-        title = (
-            'TITLE "Colorimetric Gamma 2.2 Balanced Highlight-Protected SDR-to-PQ (1000 nits)"'
-            if is_balanced else 'TITLE "Colorimetric Highlight-Protected SDR-to-PQ (450 nits)"'
-        )
-        knee = NATURAL_KNEE
+        cap = params["peak_nits"]
+        knee = params["knee"]
         inv_span = 1.0 / (1.0 - knee)
-        base = NATURAL_BASE_NITS
-        boost = NATURAL_BOOST_NITS
+        base = params["base_nits"]
+        boost = params["boost_nits"]
+        power = params["power"]
+        title = (
+            f'TITLE "Colorimetric Gamma {gamma:.2f} SDR-to-PQ '
+            f'(base {base:.0f} nits, peak {cap:.0f} nits)"'
+        )
         lines = [f"{title}\nLUT_3D_SIZE {size}\nDOMAIN_MIN 0 0 0\nDOMAIN_MAX 1 1 1\n"]
         append = lines.append
         for bi in range(size):
@@ -1037,13 +1144,13 @@ def _write_colorimetric_lut(path: Path, style: str, size: int = NATURAL_LUT_SIZE
                     if y <= 1e-9:
                         append("0.0000000 0.0000000 0.0000000\n")
                         continue
-                    if is_balanced:
-                        tn = balanced_target_nits(y)
-                    elif y <= knee:
+                    if y <= knee:
                         tn = base * y
-                    else:
+                    elif y <= 1.0:
                         t = (y - knee) * inv_span
-                        tn = base * y + boost * t * t
+                        tn = base * y + boost * (t ** power)
+                    else:
+                        tn = cap
                     gain = tn / y
                     rn, gn, bn = r20 * gain, g20 * gain, b20 * gain
                     peak = rn if rn >= gn and rn >= bn else (gn if gn >= bn else bn)
@@ -1061,18 +1168,20 @@ def _write_colorimetric_lut(path: Path, style: str, size: int = NATURAL_LUT_SIZE
                     append(f"{pr:.7f} {pg:.7f} {pb:.7f}\n")
         cached = "".join(lines)
         with _NATURAL_LUT_LOCK:
+            if len(_NATURAL_LUT_CACHE) >= 12:
+                _NATURAL_LUT_CACHE.clear()
             _NATURAL_LUT_CACHE[cache_key] = cached
     path.write_text(cached, encoding="ascii", newline="\n")
 
 
-def write_balanced_lut(path: Path, size: int = NATURAL_LUT_SIZE):
+def write_balanced_lut(path: Path, size: int = NATURAL_LUT_SIZE, curve_params: dict | None = None):
     """Write a cached 49^3 tetrahedral 3D LUT for balanced 1000-nit cinema HDR10."""
-    _write_colorimetric_lut(path, "balanced", size)
+    _write_colorimetric_lut(path, "balanced", size, curve_params=curve_params)
 
 
-def write_natural_lut(path: Path, size: int = NATURAL_LUT_SIZE):
+def write_natural_lut(path: Path, size: int = NATURAL_LUT_SIZE, curve_params: dict | None = None):
     """Write a cached 49^3 tetrahedral 3D LUT for natural highlight-protected HDR10."""
-    _write_colorimetric_lut(path, "natural", size)
+    _write_colorimetric_lut(path, "natural", size, curve_params=curve_params)
 
 
 def write_curve(path: Path, peak=1000.0):
@@ -1132,72 +1241,48 @@ def filter_chain(p: dict, width: int, height: int, lut_name="tone.cube", style="
     ])
 
 
-def write_balanced_shader(path: Path, primaries: str = "bt709"):
+def write_colorimetric_shader(path: Path, style: str, primaries: str = "bt709",
+                              curve_params: dict | None = None):
+    """Write a self-contained MAIN-stage GLSL shader for balanced or natural HDR10."""
+    params = curve_params if curve_params is not None else resolve_curve_params(style)
+    m = PRIMARY_TO_BT2020.get(primaries, M_BT709_TO_BT2020)
+    yr, yg, yb = Y_BT2020
+    span = 1.0 - params["knee"]
+    shader = (
+        "//!HOOK MAIN\n"
+        "//!BIND HOOKED\n"
+        "vec4 hook() {\n"
+        "    vec4 c = HOOKED_texOff(0);\n"
+        f"    vec3 lin = pow(clamp(c.rgb, 0.0, 1.0), vec3({params['gamma']:.4f}));\n"
+        "    vec3 b20 = vec3(\n"
+        f"        dot(lin, vec3({m[0][0]:.7f}, {m[0][1]:.7f}, {m[0][2]:.7f})),\n"
+        f"        dot(lin, vec3({m[1][0]:.7f}, {m[1][1]:.7f}, {m[1][2]:.7f})),\n"
+        f"        dot(lin, vec3({m[2][0]:.7f}, {m[2][1]:.7f}, {m[2][2]:.7f}))\n"
+        "    );\n"
+        f"    float y = dot(b20, vec3({yr:.4f}, {yg:.4f}, {yb:.4f}));\n"
+        "    if (y <= 1e-9) return vec4(0.0, 0.0, 0.0, c.a);\n"
+        f"    float tn = (y <= {params['knee']:.6f}) ? ({params['base_nits']:.6f} * y) : "
+        f"((y >= 1.0) ? {params['peak_nits']:.6f} : "
+        f"({params['base_nits']:.6f} * y + {params['boost_nits']:.6f} * pow((y - {params['knee']:.6f}) / {span:.6f}, {params['power']:.6f})));\n"
+        "    vec3 nits = b20 * (tn / y);\n"
+        "    float pk = max(nits.r, max(nits.g, nits.b));\n"
+        f"    if (pk > {params['peak_nits']:.6f}) nits *= ({params['peak_nits']:.6f} / pk);\n"
+        f"    vec3 x = pow(max(nits, vec3(0.0)) * 0.0001, vec3({M1:.13f}));\n"
+        f"    vec3 pq = pow(({C1:.10f} + {C2:.10f} * x) / (1.0 + {C3:.10f} * x), vec3({M2:.10f}));\n"
+        "    return vec4(pq, c.a);\n"
+        "}\n"
+    )
+    path.write_text(shader, encoding="ascii", newline="\n")
+
+
+def write_balanced_shader(path: Path, primaries: str = "bt709", curve_params: dict | None = None):
     """Write a self-contained MAIN-stage GLSL shader for balanced 1000-nit cinema HDR10."""
-    m = PRIMARY_TO_BT2020.get(primaries, M_BT709_TO_BT2020)
-    yr, yg, yb = Y_BT2020
-    span = 1.0 - BALANCED_KNEE
-    shader = (
-        "//!HOOK MAIN\n"
-        "//!BIND HOOKED\n"
-        "vec4 hook() {\n"
-        "    vec4 c = HOOKED_texOff(0);\n"
-        f"    vec3 lin = pow(clamp(c.rgb, 0.0, 1.0), vec3({BALANCED_GAMMA:.4f}));\n"
-        "    vec3 b20 = vec3(\n"
-        f"        dot(lin, vec3({m[0][0]:.7f}, {m[0][1]:.7f}, {m[0][2]:.7f})),\n"
-        f"        dot(lin, vec3({m[1][0]:.7f}, {m[1][1]:.7f}, {m[1][2]:.7f})),\n"
-        f"        dot(lin, vec3({m[2][0]:.7f}, {m[2][1]:.7f}, {m[2][2]:.7f}))\n"
-        "    );\n"
-        f"    float y = dot(b20, vec3({yr:.4f}, {yg:.4f}, {yb:.4f}));\n"
-        "    if (y <= 1e-9) return vec4(0.0, 0.0, 0.0, c.a);\n"
-        f"    float tn = (y <= {BALANCED_KNEE:.6f}) ? ({BALANCED_BASE_NITS:.6f} * y) : "
-        f"((y >= 1.0) ? {BALANCED_PEAK_NITS:.6f} : "
-        f"({BALANCED_BASE_NITS:.6f} * y + {BALANCED_BOOST_NITS:.6f} * pow((y - {BALANCED_KNEE:.6f}) / {span:.6f}, {BALANCED_POWER:.6f})));\n"
-        "    vec3 nits = b20 * (tn / y);\n"
-        "    float pk = max(nits.r, max(nits.g, nits.b));\n"
-        f"    if (pk > {BALANCED_PEAK_NITS:.6f}) nits *= ({BALANCED_PEAK_NITS:.6f} / pk);\n"
-        f"    vec3 x = pow(max(nits, vec3(0.0)) * 0.0001, vec3({M1:.13f}));\n"
-        f"    vec3 pq = pow(({C1:.10f} + {C2:.10f} * x) / (1.0 + {C3:.10f} * x), vec3({M2:.10f}));\n"
-        "    return vec4(pq, c.a);\n"
-        "}\n"
-    )
-    path.write_text(shader, encoding="ascii", newline="\n")
+    write_colorimetric_shader(path, "balanced", primaries=primaries, curve_params=curve_params)
 
 
-def write_natural_shader(path: Path, primaries: str = "bt709"):
-    """Write a self-contained MAIN-stage GLSL shader for highlight-protected HDR10.
-
-    Running with libplacebo color_primaries=auto:color_trc=auto:disable_linear=true
-    keeps libplacebo from altering luminance when input-side HDR10 static metadata is
-    attached for hardware encoders, while executing exact BT.1886->BT.2020->PQ on GPU.
-    """
-    m = PRIMARY_TO_BT2020.get(primaries, M_BT709_TO_BT2020)
-    yr, yg, yb = Y_BT2020
-    span = 1.0 - NATURAL_KNEE
-    shader = (
-        "//!HOOK MAIN\n"
-        "//!BIND HOOKED\n"
-        "vec4 hook() {\n"
-        "    vec4 c = HOOKED_texOff(0);\n"
-        "    vec3 lin = pow(clamp(c.rgb, 0.0, 1.0), vec3(2.4));\n"
-        "    vec3 b20 = vec3(\n"
-        f"        dot(lin, vec3({m[0][0]:.7f}, {m[0][1]:.7f}, {m[0][2]:.7f})),\n"
-        f"        dot(lin, vec3({m[1][0]:.7f}, {m[1][1]:.7f}, {m[1][2]:.7f})),\n"
-        f"        dot(lin, vec3({m[2][0]:.7f}, {m[2][1]:.7f}, {m[2][2]:.7f}))\n"
-        "    );\n"
-        f"    float y = dot(b20, vec3({yr:.4f}, {yg:.4f}, {yb:.4f}));\n"
-        "    if (y <= 1e-9) return vec4(0.0, 0.0, 0.0, c.a);\n"
-        f"    float tn = (y <= {NATURAL_KNEE:.6f}) ? ({NATURAL_BASE_NITS:.6f} * y) : "
-        f"({NATURAL_BASE_NITS:.6f} * y + {NATURAL_BOOST_NITS:.6f} * pow(min((y - {NATURAL_KNEE:.6f}) / {span:.6f}, 1.0), 2.0));\n"
-        "    vec3 nits = b20 * (tn / y);\n"
-        "    float pk = max(nits.r, max(nits.g, nits.b));\n"
-        f"    if (pk > {NATURAL_PEAK_NITS:.6f}) nits *= ({NATURAL_PEAK_NITS:.6f} / pk);\n"
-        f"    vec3 x = pow(max(nits, vec3(0.0)) * 0.0001, vec3({M1:.13f}));\n"
-        f"    vec3 pq = pow(({C1:.10f} + {C2:.10f} * x) / (1.0 + {C3:.10f} * x), vec3({M2:.10f}));\n"
-        "    return vec4(pq, c.a);\n"
-        "}\n"
-    )
-    path.write_text(shader, encoding="ascii", newline="\n")
+def write_natural_shader(path: Path, primaries: str = "bt709", curve_params: dict | None = None):
+    """Write a self-contained MAIN-stage GLSL shader for highlight-protected HDR10."""
+    write_colorimetric_shader(path, "natural", primaries=primaries, curve_params=curve_params)
 
 
 def write_vivid_shader(path: Path, matrix: str = "bt709", peak: float = 1000.0):
@@ -1273,6 +1358,14 @@ class Options:
     hdr_style: str = "balanced"
     gpu_filter: str = "auto"
     multipass: bool = False
+    background_mode: bool = False
+    curve_gamma: float | None = None
+    curve_base_nits: float | None = None
+    curve_peak_nits: float | None = None
+    rtx_max_luminance: int = 1000
+    rtx_middle_gray: int = 25
+    rtx_contrast: int = 125
+    rtx_saturation: int = 100
     audio_streams: list[int] | None = None
     subtitle_streams: list[int] | None = None
 
@@ -1295,8 +1388,199 @@ def clear_gpu_filter_cache() -> None:
         _GPU_FILTER_CACHE.clear()
 
 
+def clear_rtx_hdr_cache() -> None:
+    """Clear cached external NVIDIA RTX Video HDR engine probe results."""
+    with _RTX_HDR_CACHE_LOCK:
+        _RTX_HDR_CACHE.clear()
+
+
+def rtx_bin_directory() -> Path:
+    """Return the preferred local bin directory where external RTX Video HDR binaries can be placed."""
+    return app_dir() / "bin"
+
+
+def detect_rtx_hdr_engine(force: bool = False, detected_encoders: dict | None = None) -> dict:
+    """Probe whether optional external NVIDIA RTX Video HDR (RTXVideoProcessor + nvngx_truehdr.dll) is installed."""
+    cache_key = str(app_dir())
+    with _RTX_HDR_CACHE_LOCK:
+        if not force and cache_key in _RTX_HDR_CACHE:
+            return dict(_RTX_HDR_CACHE[cache_key])
+    root_dir = app_dir()
+    exe_candidates = [
+        root_dir / "bin" / "RTXVideoProcessor.exe",
+        root_dir / "bin" / "rtx" / "RTXVideoProcessor.exe",
+        root_dir / "RTXVideoProcessor.exe",
+    ]
+    exe_path = next((p for p in exe_candidates if p.is_file()), None)
+    if exe_path is None:
+        which = shutil.which("RTXVideoProcessor") or shutil.which("RTXVideoProcessor.exe")
+        if which:
+            exe_path = Path(which)
+
+    dll_candidates = []
+    if exe_path is not None:
+        dll_candidates.append(exe_path.parent / "nvngx_truehdr.dll")
+    dll_candidates += [
+        root_dir / "bin" / "nvngx_truehdr.dll",
+        root_dir / "bin" / "rtx" / "nvngx_truehdr.dll",
+        root_dir / "nvngx_truehdr.dll",
+    ]
+    dll_path = next((p for p in dll_candidates if p.is_file()), None)
+
+    enc_map = detected_encoders if detected_encoders is not None else detect_encoders()
+    nvenc_ok = bool(enc_map.get("nvenc", {}).get("available"))
+    available = bool(exe_path and dll_path and nvenc_ok)
+    if available:
+        reason = ""
+    elif not nvenc_ok:
+        reason = "NVIDIA RTX AI HDR 需要支持 10-bit HEVC 的 NVIDIA RTX 20/30/40/50 系显卡"
+    elif exe_path is None:
+        reason = f"未检测到外置 RTXVideoProcessor.exe（请将其与 NVIDIA RTX Video SDK 的 nvngx_truehdr.dll 放入 {rtx_bin_directory()}）"
+    else:
+        reason = f"已找到 RTXVideoProcessor.exe，但缺少 NVIDIA 官方 nvngx_truehdr.dll（请从 RTX Video SDK 复制到 {exe_path.parent}）"
+
+    result = dict(
+        available=available,
+        exe_path=str(exe_path) if exe_path else "",
+        dll_path=str(dll_path) if dll_path else "",
+        dll_found=bool(dll_path),
+        nvenc_available=nvenc_ok,
+        bin_dir=str(rtx_bin_directory()),
+        reason=reason,
+    )
+    with _RTX_HDR_CACHE_LOCK:
+        _RTX_HDR_CACHE[cache_key] = dict(result)
+    return dict(result)
+
+
+def build_rtx_hdr_command(opts: Options, exe_path: str, input_path: str,
+                          output_video_path: str, target_bps: int | None = None) -> list[str]:
+    """Build a DrC0ns0le/RTXVideoProcessor CLI invocation for Tensor Core TrueHDR SDR->HDR10."""
+    max_lum = max(400, min(1500, int(round(opts.rtx_max_luminance))))
+    mid_gray = max(10, min(50, int(round(opts.rtx_middle_gray))))
+    contrast = max(0, min(200, int(round(opts.rtx_contrast))))
+    saturation = max(0, min(200, int(round(opts.rtx_saturation))))
+    cmd = [
+        exe_path,
+        input_path,
+        output_video_path,
+        "--no-vsr",
+        "--thdr-max-luminance", str(max_lum),
+        "--thdr-middle-gray", str(mid_gray),
+        "--thdr-contrast", str(contrast),
+        "--thdr-saturation", str(saturation),
+    ]
+    if opts.quality == "source-size" and target_bps and target_bps > 0:
+        mbps = max(0.5, target_bps / 1_000_000.0)
+        cmd += ["--nvenc-preset", "p6", "--nvenc-rc", "vbr", "--nvenc-bitrate", f"{mbps:.2f}"]
+    else:
+        preset_map = {"fast": ("p2", "25"), "standard": ("p5", "23"), "fine": ("p6", "21")}
+        preset, qp = preset_map.get(opts.quality, ("p5", "23"))
+        cmd += ["--nvenc-preset", preset, "--nvenc-rc", "constqp", "--nvenc-qp", qp]
+    return cmd
+
+
+def _stream_payload_rate(stream: dict, seconds: float) -> float:
+    tags = {key.upper(): value for key, value in stream.get("tags", {}).items()}
+    rate = _known_duration(stream.get("bit_rate"), tags.get("BPS"), tags.get("BPS-ENG"))
+    if rate:
+        return rate
+    size = _known_duration(tags.get("NUMBER_OF_BYTES"), tags.get("NUMBER_OF_BYTES-ENG"))
+    return size * 8 / seconds if seconds else 0
+
+
+def _sample_audio_rate(source: str, stream_index: int, start: float, duration: float) -> float:
+    """Estimate copied audio without scanning an entire feature-length MKV."""
+    intervals = ",".join(f"{start + duration * frac:.6f}%+2" for frac in (.1, .5, .9))
+    result = capture([find_tool("ffprobe"), "-v", "error", "-select_streams", str(stream_index),
+                      "-read_intervals", intervals, "-show_packets", "-show_entries",
+                      "packet=size,duration_time", "-of", "json", source])
+    packets = json.loads(result.stdout).get("packets", []) if result.returncode == 0 else []
+    total_bytes, total_seconds = 0, 0.0
+    for packet in packets:
+        span = _finite_number(packet.get("duration_time"))
+        size = _finite_number(packet.get("size"))
+        if span and span > 0 and size and size > 0:
+            total_seconds += span
+            total_bytes += int(size)
+    if not total_seconds:
+        raise ConversionError("无法估算保留音轨的码率。请改选标准画质，或取消勾选该音轨。")
+    return 8 * total_bytes / total_seconds
+
+
+def _source_size_budget(opts: Options, info: dict, video_seconds: float, audio: list[dict],
+                        subs: list[dict], container: str, attachments: bool) -> dict:
+    fmt = info.get("format", {})
+    full_seconds = _known_duration(fmt.get("duration"), video_seconds)
+    if not full_seconds or not video_seconds:
+        raise ConversionError("接近原片大小需要已知视频时长，请改选标准或精细画质。")
+    source_bytes = int(_known_duration(fmt.get("size")) or Path(opts.source).stat().st_size)
+    if source_bytes <= 0:
+        raise ConversionError("无法读取原片大小。")
+    video_start = _video_offset(info, video_stream(info))
+    end = min(opts.start + (opts.duration or math.inf), video_seconds)
+    video_span = end - max(video_start, opts.start)
+    if video_span <= 0:
+        raise ConversionError("所选时段没有可编码的画面。")
+    window = min(opts.duration or math.inf, max(0, full_seconds - opts.start))
+    if container == "mkv" and opts.duration is not None:
+        window = min(window, end - opts.start)
+    target_bytes = round(source_bytes * window / full_seconds)
+    audio_bytes = 0.0
+    for stream in audio:
+        seconds = _known_duration(stream.get("duration"), full_seconds)
+        offset = _video_offset(info, stream)
+        overlap = max(0, min(opts.start + window, offset + seconds) - max(opts.start, offset))
+        if not overlap:
+            continue
+        if opts.audio_effect == "surround":
+            rate = 320_000
+        elif not _audio_stream_copyable(stream, container):
+            rate = 1000 * int(_aac_bitrate_for_channels(_finite_number(stream.get("channels")))[:-1])
+        else:
+            rate = _stream_payload_rate(stream, seconds)
+            if not rate:
+                rate = _sample_audio_rate(opts.source, stream["index"], max(opts.start, offset), overlap)
+        audio_bytes += rate * overlap / 8
+    subtitle_bytes = sum(_stream_payload_rate(s, full_seconds) * window / 8 for s in subs)
+    attachment_bytes = sum(int(s.get("extradata_size") or 0) for s in info["streams"]
+                           if attachments and s.get("codec_type") == "attachment")
+    target_bps = int((target_bytes * .99 - audio_bytes - subtitle_bytes - attachment_bytes) * 8 / video_span)
+    if target_bps < 1000:
+        raise ConversionError("音轨和封装已占满目标体积，请减少音轨或选择其他画质。")
+    return dict(source_bytes=source_bytes, target_bytes=target_bytes, video_bps=min(target_bps, 1_073_741_823),
+                estimated_audio_bytes=round(audio_bytes), estimated_subtitle_bytes=round(subtitle_bytes),
+                attachment_bytes=attachment_bytes)
+
+
 def _hardware_encoder_args(encoder_key: str, quality: str, multipass: bool = False,
-                           qsv_extbrc: bool = False) -> tuple[list[str], dict]:
+                           qsv_extbrc: bool = False, target_bps: int | None = None) -> tuple[list[str], dict]:
+    if quality == "source-size":
+        if not target_bps or target_bps <= 0:
+            raise ConversionError("缺少视频目标码率。")
+        codec = ENCODER_SPECS[encoder_key]["codec"]
+        if encoder_key == "vulkan":
+            flags = [
+                "-c:v", "hevc_vulkan", "-profile:v", "main10", "-async_depth", "4", "-rc_mode", "vbr",
+                "-b:v", str(target_bps), "-maxrate:v", str(2 * target_bps), "-bufsize:v", str(2 * target_bps),
+            ]
+            return flags, dict(codec="hevc_vulkan", preset="vulkan", crf=None, quality_control=f"Vulkan VBR {target_bps} bit/s")
+        presets = {"nvenc": "p6", "qsv": "slow", "amf": "quality"}
+        preset = presets[encoder_key]
+        flags = ["-c:v", codec, "-profile:v", "main10", "-pix_fmt", "p010le"]
+        if encoder_key == "nvenc":
+            flags += ["-preset", preset, "-tune", "hq", "-rc", "vbr", "-spatial-aq", "1"]
+            if multipass:
+                flags += ["-multipass", "qres"]
+        elif encoder_key == "qsv":
+            flags += ["-preset", preset]
+            if qsv_extbrc:
+                flags += ["-extbrc", "1"]
+        else:
+            flags += ["-bitdepth", "10", "-usage", "transcoding", "-quality", preset,
+                      "-rc", "vbr_peak", "-header_insertion_mode", "gop"]
+        flags += ["-b:v", str(target_bps), "-maxrate:v", str(2 * target_bps), "-bufsize:v", str(2 * target_bps)]
+        return flags, dict(codec=codec, preset=preset, crf=None, quality_control=f"VBR {target_bps} bit/s")
     if encoder_key == "nvenc":
         mp_args = ["-multipass", "qres"] if multipass else []
         mp_suffix = " (multipass)" if multipass else ""
@@ -1330,13 +1614,14 @@ def _hardware_encoder_args(encoder_key: str, quality: str, multipass: bool = Fal
     if encoder_key == "qsv":
         if quality == "lossless":
             raise ConversionError("Intel 显卡加速 (QSV) 不支持 10-bit HEVC 无损编码，画面无损档请改用“自动”或“CPU 软件编码”。")
+        # Keep QSV fast tier unencumbered by ExtBRC/MBBRC so Intel iGPUs reach peak 4K throughput.
         extbrc_args = ["-extbrc", "1", "-mbbrc", "1", "-adaptive_i", "1", "-adaptive_b", "1"] if qsv_extbrc else []
         extbrc_suffix = " + ExtBRC" if qsv_extbrc else ""
         configs = {
             "fast": (
                 ["-c:v", "hevc_qsv", "-profile:v", "main10", "-pix_fmt", "p010le",
-                 "-preset", "faster", "-global_quality", "23", *extbrc_args],
-                dict(codec="hevc_qsv", preset="faster", crf=None, quality_control="ICQ 23" + extbrc_suffix),
+                 "-preset", "veryfast", "-global_quality", "23"],
+                dict(codec="hevc_qsv", preset="veryfast", crf=None, quality_control="ICQ 23"),
             ),
             "standard": (
                 ["-c:v", "hevc_qsv", "-profile:v", "main10", "-pix_fmt", "p010le",
@@ -1374,6 +1659,15 @@ def _hardware_encoder_args(encoder_key: str, quality: str, multipass: bool = Fal
             ),
         }
         return configs[quality]
+    if encoder_key == "vulkan":
+        if quality == "lossless":
+            raise ConversionError("Vulkan 零拷贝编码不支持 10-bit HEVC 无损模式，画面无损档请改用“自动”或“CPU 软件编码”。")
+        qp_map = {"fast": "25", "standard": "23", "fine": "21"}
+        qp = qp_map[quality]
+        return (
+            ["-c:v", "hevc_vulkan", "-profile:v", "main10", "-async_depth", "4", "-qp", qp],
+            dict(codec="hevc_vulkan", preset="vulkan", crf=None, quality_control=f"Vulkan QP {qp}"),
+        )
     raise ConversionError("未知的硬件编码器。")
 
 
@@ -1568,18 +1862,35 @@ def _probe_hardware_encoder(ffmpeg_path: str, key: str, compiled: set[str]) -> d
     enc_args, _ = _hardware_encoder_args(key, "standard")
     with tempfile.TemporaryDirectory(prefix=f"sdr2hdr-probe-{key}-") as tmp:
         probe_mp4 = Path(tmp) / "probe.mp4"
-        base_prefix = [
-            ffmpeg_path, "-hide_banner", "-nostdin", "-y", "-v", "error", "-f", "lavfi",
-            "-mastering_display:v", MASTERING_DISPLAY,
-            "-content_light:v", CONTENT_LIGHT,
-            "-i", "color=c=gray:s=256x144:r=25:d=0.08",
-            "-vf", "format=yuv420p10le,setparams=range=limited:color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc,format=p010le",
-        ]
-        hdr_suffix = [
-            "-color_primaries", "bt2020", "-color_trc", "smpte2084",
-            "-colorspace", "bt2020nc", "-color_range", "tv",
-            "-tag:v", "hvc1", "-movflags", "+faststart+write_colr",
-        ]
+        if key == "vulkan":
+            base_prefix = [
+                ffmpeg_path, "-hide_banner", "-nostdin", "-y", "-v", "error",
+                "-init_hw_device", "vulkan=vk:0", "-filter_hw_device", "vk",
+                "-f", "lavfi",
+                "-mastering_display:v", MASTERING_DISPLAY,
+                "-content_light:v", CONTENT_LIGHT,
+                "-i", "color=c=gray:s=256x144:r=25:d=0.08",
+                "-vf", "format=yuv420p10le,setparams=range=limited:color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc,format=p010le,hwupload",
+            ]
+            hdr_suffix = [
+                "-color_primaries", "bt2020", "-color_trc", "smpte2084",
+                "-colorspace", "bt2020nc", "-color_range", "tv",
+                "-tag:v", "hvc1", "-bsf:v", VULKAN_HDR10_METADATA_BSF,
+                "-movflags", "+faststart+write_colr",
+            ]
+        else:
+            base_prefix = [
+                ffmpeg_path, "-hide_banner", "-nostdin", "-y", "-v", "error", "-f", "lavfi",
+                "-mastering_display:v", MASTERING_DISPLAY,
+                "-content_light:v", CONTENT_LIGHT,
+                "-i", "color=c=gray:s=256x144:r=25:d=0.08",
+                "-vf", "format=yuv420p10le,setparams=range=limited:color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc,format=p010le",
+            ]
+            hdr_suffix = [
+                "-color_primaries", "bt2020", "-color_trc", "smpte2084",
+                "-colorspace", "bt2020nc", "-color_range", "tv",
+                "-tag:v", "hvc1", "-movflags", "+faststart+write_colr",
+            ]
         try:
             result = capture([*base_prefix, *enc_args, *hdr_suffix, str(probe_mp4)], timeout=15)
         except (subprocess.TimeoutExpired, OSError):
@@ -1591,6 +1902,8 @@ def _probe_hardware_encoder(ffmpeg_path: str, key: str, compiled: set[str]) -> d
                 token in stderr_lower for token in ("unrecognized", "option not found", "invalid", "not supported")
             ):
                 entry["reason"] = "当前 FFmpeg 版本不支持硬件编码写入 HDR10 静态元数据，请升级到较新的完整 FFmpeg"
+            elif key == "vulkan":
+                entry["reason"] = "当前显卡驱动不支持 Vulkan Video 10-bit HEVC 硬件编码"
             else:
                 entry["reason"] = "未检测到可用的该显卡硬件编码器或驱动不支持 10-bit HEVC"
             return entry
@@ -1644,10 +1957,10 @@ def detect_encoders(force: bool = False) -> dict[str, dict]:
             "reason": "" if cpu_ok else "当前 FFmpeg 未包含 libx265 编码器",
         }
     }
-    with concurrent.futures.ThreadPoolExecutor(max_workers=len(HARDWARE_PRIORITY)) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=len(ALL_HARDWARE_ENCODERS)) as pool:
         futures = {key: pool.submit(_probe_hardware_encoder, ffmpeg_path, key, compiled)
-                   for key in HARDWARE_PRIORITY}
-        for key in HARDWARE_PRIORITY:
+                   for key in ALL_HARDWARE_ENCODERS}
+        for key in ALL_HARDWARE_ENCODERS:
             results[key] = futures[key].result()
     with _ENCODER_CACHE_LOCK:
         _ENCODER_CACHE[ffmpeg_path] = {k: dict(v) for k, v in results.items()}
@@ -1657,7 +1970,7 @@ def detect_encoders(force: bool = False) -> dict[str, dict]:
 def resolve_encoder(requested: str, quality: str, width: int, height: int,
                     detected: dict | None = None) -> tuple[str, str]:
     """Resolve the active encoder key and fallback/selection note for a job."""
-    if requested not in ("auto", "cpu", *HARDWARE_PRIORITY):
+    if requested not in ("auto", "cpu", *ALL_HARDWARE_ENCODERS):
         raise ConversionError("未知的编码器设置。")
     detected = detected if detected is not None else detect_encoders()
     cpu_info = detected.get("cpu", {})
@@ -1700,11 +2013,11 @@ def build_command(opts: Options, info: dict, destination: Path,
                   gpu_filter_caps: dict | None = None) -> tuple[list[str], dict]:
     if opts.audio_effect not in ("original", "surround"):
         raise ConversionError("未知音效设置。")
-    if opts.quality not in ("fast", "standard", "fine", "lossless"):
+    if opts.quality not in ("fast", "standard", "fine", "source-size", "lossless"):
         raise ConversionError("未知的画面编码档位。")
     if opts.dv_mode not in ("auto", "strip", "reencode"):
         raise ConversionError("未知的杜比视界处理模式。")
-    if opts.hdr_style not in STYLE_LUT_NAMES:
+    if opts.hdr_style not in ALL_HDR_STYLES:
         raise ConversionError("未知的 HDR 风格设置。")
     if opts.gpu_filter not in ("auto", "on", "off", "simd"):
         raise ConversionError("未知的 GPU 滤镜加速设置。")
@@ -1735,13 +2048,18 @@ def build_command(opts: Options, info: dict, destination: Path,
             video_operation = "sdr_to_hdr"
             p = source_properties(info)
 
+    if video_operation == "sdr_to_hdr" and opts.hdr_style == "rtx_hdr":
+        raise ConversionError("NVIDIA RTX AI HDR 需通过外置引擎管线执行，请通过 convert() 或 CLI/GUI 启动。")
+
     stream_copy = video_operation in ("copy_hdr", "dv_strip")
     w, h = (p["width"], p["height"]) if stream_copy else dimensions(p, opts.resolution)
     lossless_video = opts.quality == "lossless" and not stream_copy
     dv_bsf = None
+    curve_params = None
     mastering_str, content_light_str, peak_nits = MASTERING_DISPLAY, CONTENT_LIGHT, 1000
     tools = None
     qsv_extbrc = False
+    is_vulkan_enc = False
 
     if video_operation == "copy_hdr":
         encoder_key, encoder_note = "copy", ""
@@ -1775,13 +2093,17 @@ def build_command(opts: Options, info: dict, destination: Path,
             if not tools.get("libplacebo"):
                 raise ConversionError(tools.get("libplacebo_reason") or "当前 FFmpeg 或显卡驱动不支持 libplacebo／Vulkan，无法转换杜比视界。")
             mastering_str, content_light_str, peak_nits = _dv_static_metadata(dv)
-        elif opts.hdr_style == "balanced":
-            mastering_str, content_light_str, peak_nits = MASTERING_DISPLAY, BALANCED_CONTENT_LIGHT, int(BALANCED_PEAK_NITS)
-        elif opts.hdr_style == "natural":
-            mastering_str, content_light_str, peak_nits = MASTERING_DISPLAY, NATURAL_CONTENT_LIGHT, int(NATURAL_PEAK_NITS)
+        elif opts.hdr_style in ("balanced", "natural"):
+            curve_params = resolve_curve_params(
+                opts.hdr_style, opts.curve_gamma, opts.curve_base_nits, opts.curve_peak_nits
+            )
+            mastering_str = curve_params["mastering_display"]
+            content_light_str = curve_params["content_light"]
+            peak_nits = curve_params["peak_int"]
         detected_map = detected_encoders if detected_encoders is not None else detect_encoders()
         encoder_key, encoder_note = resolve_encoder(opts.encoder, opts.quality, w, h, detected=detected_map)
-        is_hw = encoder_key in HARDWARE_PRIORITY
+        is_hw = encoder_key in ALL_HARDWARE_ENCODERS
+        is_vulkan_enc = encoder_key == "vulkan"
         qsv_extbrc = bool(detected_map.get("qsv", {}).get("extbrc"))
         encoder_label = ENCODER_SPECS[encoder_key]["label"]
 
@@ -1800,19 +2122,27 @@ def build_command(opts: Options, info: dict, destination: Path,
                     use_gpu_filter = True
                     codec_name = p.get("codec_name", "")
                     pix_fmt = p.get("pixel_format", "")
-                    # Avoid NVIDIA Windows Vulkan Video H.264 decoder stall; use Vulkan hwdec only for HEVC/AV1.
-                    hwdec_codec_ok = codec_name in ("hevc", "av1") and pix_fmt in ("yuv420p", "yuv420p10le", "nv12", "p010le")
+                    # Non-Vulkan encoders keep H.264 on full-thread CPU decode to avoid Windows Vulkan->CPU readback stalls;
+                    # Vulkan zero-copy keeps H.264/HEVC/AV1 entirely in VRAM.
+                    hwdec_codecs = ("hevc", "av1", "h264") if is_vulkan_enc else ("hevc", "av1")
+                    hwdec_codec_ok = codec_name in hwdec_codecs and pix_fmt in ("yuv420p", "yuv420p10le", "nv12", "p010le")
                     hwdec_color_ok = (
                         p["range"] == "limited"
                         and p["transfer"] in ("bt709", "smpte170m", "bt2020-10", "bt2020-12")
                     )
                     use_vulkan_hwdec = bool(gpu_caps.get("vulkan_hwdec") and hwdec_codec_ok and hwdec_color_ok)
-                    pipeline_note = "Vulkan 硬解 + libplacebo GPU 色彩管线" if use_vulkan_hwdec else "libplacebo GPU 色彩管线"
+                    if is_vulkan_enc:
+                        pipeline_note = (
+                            "Vulkan 全显存零拷贝管线" if use_vulkan_hwdec
+                            else "libplacebo GPU 显存着色器 + Vulkan 零拷贝编码"
+                        )
+                    else:
+                        pipeline_note = "Vulkan 硬解 + libplacebo GPU 色彩管线" if use_vulkan_hwdec else "libplacebo GPU 色彩管线"
                     encoder_note = f"{encoder_note}（{pipeline_note}）" if encoder_note else f"已启用 {pipeline_note}"
         if opts.gpu_filter == "simd" or (opts.gpu_filter == "auto" and not use_gpu_filter):
             use_fast_hw_filter = True
             pipeline_note = ("CPU 高速滤镜 + 显卡编码" if opts.gpu_filter == "simd"
-                             else "显卡滤镜不适用，使用低线程 CPU 滤镜 + 显卡编码")
+                             else "显卡滤镜不适用，使用多线程 CPU 滤镜 + 显卡编码")
             encoder_note = f"{encoder_note}（{pipeline_note}）" if encoder_note else f"已启用 {pipeline_note}"
     elif video_operation == "dv_reencode" and not lossless_video and opts.gpu_filter != "off":
         gpu_caps = gpu_filter_caps if gpu_filter_caps is not None else detect_gpu_filter()
@@ -1821,18 +2151,24 @@ def build_command(opts: Options, info: dict, destination: Path,
         hwdec_codec_ok = codec_name in ("hevc", "av1") and pix_fmt in ("yuv420p10le", "p010le", "yuv420p", "nv12")
         if gpu_caps.get("vulkan_hwdec") and hwdec_codec_ok:
             use_vulkan_hwdec = True
-            dv_hw_note = "Vulkan 硬解 + libplacebo 杜比视界还原"
+            dv_hw_note = ("Vulkan 全显存杜比视界零拷贝管线" if is_vulkan_enc
+                          else "Vulkan 硬解 + libplacebo 杜比视界还原")
             encoder_note = f"{encoder_note}（{dv_hw_note}）" if encoder_note else f"已启用 {dv_hw_note}"
 
-    filter_threads = min(16, os.cpu_count() or 4) if is_hw else min(8, os.cpu_count() or 4)
-    codec_threads = min(8, os.cpu_count() or 4)
-    if video_operation == "sdr_to_hdr" and is_hw and not lossless_video and opts.gpu_filter == "auto":
-        # Reserve host capacity for other applications, including on software-decode/fallback paths.
-        background_threads = max(1, min(4, (os.cpu_count() or 4) // 4))
+    cpu_count = os.cpu_count() or 4
+    filter_threads = min(16, cpu_count) if is_hw else min(8, cpu_count)
+    codec_threads = min(16, cpu_count) if is_hw else min(8, cpu_count)
+    if opts.background_mode:
+        # Optional low-CPU background throttling when the user explicitly requests headroom for other apps.
+        background_threads = max(1, min(4, cpu_count // 4))
         filter_threads = codec_threads = background_threads
     args = [find_tool("ffmpeg"), "-hide_banner", "-loglevel", "warning", "-n",
             "-filter_threads", str(filter_threads), "-threads", str(codec_threads)]
-    if use_vulkan_hwdec:
+    if is_vulkan_enc:
+        args += ["-init_hw_device", "vulkan=vk:0", "-filter_hw_device", "vk"]
+        if use_vulkan_hwdec:
+            args += ["-hwaccel", "vulkan", "-hwaccel_device", "vk", "-hwaccel_output_format", "vulkan"]
+    elif use_vulkan_hwdec:
         args += ["-init_hw_device", "vulkan=vk:0", "-hwaccel", "vulkan", "-hwaccel_output_format", "vulkan"]
     if opts.start:
         args += ["-ss", str(opts.start)]
@@ -1875,9 +2211,18 @@ def build_command(opts: Options, info: dict, destination: Path,
         and any(s.get("codec_type") == "attachment" for s in info.get("streams", []))
     )
 
+    size_budget = None
+    if opts.quality == "source-size" and not stream_copy:
+        size_budget = _source_size_budget(opts, info, p["duration"], active_audio, selected_subs,
+                                          container, copy_attachments)
+
     args += ["-i", opts.source]
-    if opts.duration is not None:
-        args += ["-t", str(opts.duration)]
+    timed_mkv = is_mkv and not stream_copy and opts.duration is not None
+    clip_length = opts.duration
+    if timed_mkv and p["duration"] > opts.start:
+        clip_length = min(clip_length, p["duration"] - opts.start)
+    if clip_length is not None:
+        args += ["-t", str(clip_length)]
     args += ["-map", f"0:{p['stream_index']}"]
     for s in active_audio:
         args += ["-map", f"0:{s['index']}"]
@@ -1905,29 +2250,38 @@ def build_command(opts: Options, info: dict, destination: Path,
             opts.quality,
             multipass=bool(opts.multipass),
             qsv_extbrc=qsv_extbrc,
+            target_bps=size_budget["video_bps"] if size_budget else None,
         )
         video_codec = enc_meta["codec"]
         preset = enc_meta["preset"]
         crf = enc_meta["crf"]
         quality_control = enc_meta["quality_control"]
         if video_operation == "dv_reencode":
-            # Direct p010le output + fast lossy scaler/dither avoids Vulkan stalls at 4K;
+            # Direct p010 / p010le output + fast lossy scaler/dither avoids Vulkan stalls at 4K;
             # lossless mode uses exact yuv420p10le + ordered_fixed for bit-exact SHA-256 verification.
             dv_resizing = bool(w != p["width"] or h != p["height"])
-            vf = (dv_filter_chain(w, h, pix_fmt="yuv420p10le", fast_lossy=False) + ",format=p010le"
-                  if lossless_video else dv_filter_chain(w, h, pix_fmt="p010le", fast_lossy=True, resizing=dv_resizing))
+            if is_vulkan_enc:
+                vf = dv_filter_chain(w, h, pix_fmt="p010", fast_lossy=True, resizing=dv_resizing)
+            else:
+                vf = (dv_filter_chain(w, h, pix_fmt="yuv420p10le", fast_lossy=False) + ",format=p010le"
+                      if lossless_video else dv_filter_chain(w, h, pix_fmt="p010le", fast_lossy=True, resizing=dv_resizing))
         elif use_gpu_filter:
             shader_name = STYLE_SHADER_NAMES[opts.hdr_style]
+            out_fmt = "p010" if is_vulkan_enc else "p010le"
             vf = gpu_sdr_filter_chain(p, w, h, shader_name=shader_name, style=opts.hdr_style,
-                                      use_hwdec=use_vulkan_hwdec, pix_fmt="p010le")
+                                      use_hwdec=use_vulkan_hwdec, pix_fmt=out_fmt)
         elif use_fast_hw_filter:
             lut_name = STYLE_LUT_NAMES[opts.hdr_style]
             vf = filter_chain(p, w, h, lut_name=lut_name, style=opts.hdr_style, fast_hw=True)
+            if is_vulkan_enc:
+                vf += ",hwupload"
         else:
             # Append p010le after setsar=1 rather than replacing yuv420p10le so zscale's
             # bit-exact 10-bit dithered plane layout is preserved before semi-planar packing.
             lut_name = STYLE_LUT_NAMES[opts.hdr_style]
-            vf = filter_chain(p, w, h, lut_name=lut_name, style=opts.hdr_style) + ",format=p010le"
+            vf = filter_chain(p, w, h, lut_name=lut_name, style=opts.hdr_style) + (
+                ",format=p010le,hwupload" if is_vulkan_enc else ",format=p010le"
+            )
         args += [
             "-vf", vf,
             *enc_args,
@@ -1936,11 +2290,16 @@ def build_command(opts: Options, info: dict, destination: Path,
         ]
         if not is_mkv:
             args += ["-tag:v", "hvc1"]
+        video_bsfs = []
         if video_operation == "dv_reencode" and tools and tools.get("dovi_rpu"):
-            args += ["-bsf:v", "dovi_rpu=strip=1"]
+            video_bsfs.append("dovi_rpu=strip=1")
+        if is_vulkan_enc:
+            video_bsfs.append(VULKAN_HDR10_METADATA_BSF)
+        if video_bsfs:
+            args += ["-bsf:v", ",".join(video_bsfs)]
     else:
         preset, crf = {"fast": ("ultrafast", 21), "standard": ("fast", 19),
-                       "fine": ("medium", 18), "lossless": ("fast", None)}[opts.quality]
+                       "fine": ("medium", 18), "source-size": ("medium", None), "lossless": ("fast", None)}[opts.quality]
         video_codec = "libx265"
         quality_control = "x265 lossless=1" if lossless_video else f"CRF {crf}"
         if video_operation == "dv_reencode":
@@ -1957,6 +2316,10 @@ def build_command(opts: Options, info: dict, destination: Path,
         args += ["-vf", vf, "-c:v", "libx265", "-preset", preset]
         if crf is not None:
             args += ["-crf", str(crf)]
+        elif size_budget:
+            target_bps = size_budget["video_bps"]
+            args += ["-b:v", str(target_bps), "-maxrate:v", str(2 * target_bps), "-bufsize:v", str(2 * target_bps)]
+            quality_control = f"ABR {target_bps} bit/s"
         args += [
             "-profile:v", "main10", "-pix_fmt", "yuv420p10le", "-x265-params", params,
             "-g", str(max(1, round(p["fps"] * 4))), "-fps_mode", "passthrough", "-enc_time_base", "filter",
@@ -2026,11 +2389,34 @@ def build_command(opts: Options, info: dict, destination: Path,
     if copy_attachments:
         args += ["-c:t", "copy"]
 
+    if timed_mkv:
+        # Input seeking decodes video accurately but also forwards copied
+        # packets from the preceding keyframe. Keep audio packet contents intact.
+        if opts.start:
+            for track in audio_tracks:
+                if track["mode"] == "copy":
+                    args += [f"-bsf:a:{track['index']}", "noise=drop='lte(pts+duration,0)'"]
+        # A text cue can cross either cut. Intersect its interval with the
+        # preview rather than letting it shift the timeline or prolong playback.
+        end_expr = f"{clip_length:.9f}/TB"
+        subtitle_filter = (
+            "noise=drop='lte(pts+duration,0)*gt(duration,0)',"
+            "setts=pts='max(PTS,0)':dts='max(DTS,0)':"
+            f"duration='if(gt(DURATION,0),max(0,min(PTS+DURATION,{end_expr})-max(PTS,0)),DURATION)'"
+        )
+        for index, subtitle in enumerate(selected_subs):
+            if _subtitle_codec_mp4_supported(subtitle.get("codec_name")):
+                args += [f"-bsf:s:{index}", subtitle_filter]
+
     if not is_mkv:
         args += ["-movflags", "+faststart+write_colr"]
     args += ["-progress", "pipe:1", "-nostats", str(destination)]
-    expected_duration = min(opts.duration or float("inf"), max(0, p["duration"] - opts.start))
+    end = min(p["duration"], opts.start + (opts.duration or float("inf")))
+    expected_duration = max(0.0, end - max(opts.start, _video_offset(info, video_stream(info))))
     return args, dict(source=p, width=w, height=h, preset=preset, crf=crf,
+                      size_budget=size_budget,
+                      curve_params=curve_params,
+                      background_mode=bool(opts.background_mode),
                       container=container,
                       lossless_video=lossless_video,
                       encoder_requested="copy" if stream_copy else opts.encoder,
@@ -2041,8 +2427,9 @@ def build_command(opts: Options, info: dict, destination: Path,
                       gpu_filter=use_gpu_filter,
                       fast_hw_filter=use_fast_hw_filter,
                       vulkan_hwdec=use_vulkan_hwdec,
+                      vulkan_zero_copy=bool(is_vulkan_enc and (use_gpu_filter or video_operation == "dv_reencode")),
                       multipass=bool(opts.multipass and encoder_key == "nvenc" and not lossless_video and not stream_copy),
-                      qsv_extbrc=bool(encoder_key == "qsv" and qsv_extbrc),
+                      qsv_extbrc=bool(encoder_key == "qsv" and qsv_extbrc and opts.quality != "fast"),
                       encoder_note=encoder_note,
                       quality_control=quality_control,
                       audio=audio_summary,
@@ -2061,6 +2448,7 @@ def build_command(opts: Options, info: dict, destination: Path,
                       content_light=content_light_str,
                       nominal_peak_nits=peak_nits,
                       clipped_stream_copy=bool(stream_copy and (opts.start or opts.duration is not None)),
+                      timed_mkv=timed_mkv,
                       require_limited_range=(p.get("range") == "limited") if video_operation == "dv_strip" else True,
                       require_matrix_metadata=(p.get("matrix") == "bt2020nc") if video_operation == "dv_strip" else True,
                       require_mastering_metadata=bool(dv.get("source_has_mastering", False)) if video_operation == "dv_strip" else True,
@@ -2068,6 +2456,25 @@ def build_command(opts: Options, info: dict, destination: Path,
                       expect_audio=expect_audio,
                       expected_audio_count=len(active_audio) if expect_audio else 0,
                       expected_video_duration=expected_duration if math.isfinite(expected_duration) else None)
+
+
+def _video_packet_span(path: Path, video: dict, fps: float) -> float:
+    """Measure presentation span without decoding or keeping a full packet list."""
+    command = [find_tool("ffprobe"), "-v", "error", "-select_streams", str(video["index"]),
+               "-show_entries", "packet=pts_time,duration_time", "-of", "compact=p=0", str(path)]
+    first = math.inf
+    end = -math.inf
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          text=True, encoding="utf-8", errors="replace", creationflags=CREATE_NO_WINDOW) as proc:
+        for line in proc.stdout:
+            fields = dict(field.split("=", 1) for field in line.strip().split("|") if "=" in field)
+            pts = _finite_number(fields.get("pts_time"))
+            if pts is not None:
+                first = min(first, pts)
+                end = max(end, pts + (_known_duration(fields.get("duration_time")) or 1.0 / fps))
+        if proc.wait() != 0:
+            raise ConversionError("无法读取输出视频轨的时间戳。")
+    return max(0.0, end - first)
 
 
 def validate_export(path: Path, expected: dict) -> dict:
@@ -2085,23 +2492,29 @@ def validate_export(path: Path, expected: dict) -> dict:
             optional_metadata["mastering_metadata"] = checks.pop("mastering_metadata")
         if not expected.get("require_content_light_metadata", True):
             optional_metadata["content_light_metadata"] = checks.pop("content_light_metadata")
-    if expected.get("expected_video_duration"):
-        actual_duration = _known_duration(v.get("duration"), data.get("format", {}).get("duration"))
-        if expected.get("clipped_stream_copy"):
-            checks["duration"] = actual_duration > 0
-        else:
-            checks["duration"] = abs(actual_duration - expected["expected_video_duration"]) < max(.15, 3 / expected["source"]["fps"])
-    elif expected.get("require_nonzero_duration"):
-        actual_duration = _known_duration(v.get("duration"), data.get("format", {}).get("duration"))
+    target_duration = expected.get("expected_video_duration")
+    actual_duration = None
+    if target_duration or expected.get("require_nonzero_duration") or expected.get("timed_mkv"):
+        fps = expected["source"]["fps"]
+        actual_duration = _video_span(v)
+        if expected.get("timed_mkv") or not actual_duration:
+            actual_duration = _video_packet_span(path, v, fps)
         checks["duration"] = actual_duration > 0
+        if target_duration and not expected.get("clipped_stream_copy"):
+            checks["duration"] &= abs(actual_duration - target_duration) < max(.15, 3 / fps)
     if expected.get("expect_audio"):
         checks["audio_present"] = any(s.get("codec_type") == "audio" for s in data.get("streams", []))
     if expected.get("audio_effect") == "surround":
         a = next((s for s in data.get("streams", []) if s.get("codec_type") == "audio"), {})
         checks["stereo_aac_48k"] = a.get("codec_name") == "aac" and a.get("channels") == 2 and a.get("sample_rate") == "48000"
     if not all(checks.values()):
-        raise ConversionError("输出验证未通过：" + "、".join(k for k, ok in checks.items() if not ok))
+        failures = [k for k, ok in checks.items() if not ok]
+        if "duration" in failures and target_duration:
+            failures[failures.index("duration")] = f"视频轨时长（预期 {target_duration:.3f} 秒，实际 {actual_duration:.3f} 秒）"
+        raise ConversionError("输出验证未通过：" + "、".join(failures))
     result = dict(checks=checks, stream=v, first_frame_side_data=side, format=data.get("format", {}))
+    if actual_duration is not None:
+        result["video_duration_seconds"] = actual_duration
     if optional_metadata:
         result["optional_metadata"] = optional_metadata
     return result
@@ -2246,6 +2659,470 @@ def _next_partial_path(output: Path) -> Path:
     return candidate
 
 
+def _convert_rtx_hdr(opts: Options, source: Path, output: Path, info: dict,
+                     callback: Callable[[dict], None],
+                     cancel: threading.Event,
+                     keep_partial: threading.Event,
+                     pause: threading.Event) -> dict:
+    """Execute optional external NVIDIA RTX Video HDR (TrueHDR AI) pipeline + FFmpeg HDR10 remux."""
+    if opts.audio_effect not in ("original", "surround"):
+        raise ConversionError("未知音效设置。")
+    if opts.quality not in ("fast", "standard", "fine", "source-size", "lossless"):
+        raise ConversionError("未知的画面编码档位。")
+    if opts.quality == "lossless":
+        raise ConversionError("NVIDIA RTX AI HDR 引擎仅支持有损编码档位，请改选“快速试转”“标准画质”“精细画质”或“接近原片大小”。")
+    if opts.resolution != "original":
+        raise ConversionError("NVIDIA RTX AI HDR 模式请将输出尺寸保持为“保持原尺寸”（外置 TrueHDR 引擎不启用超分缩放）。")
+
+    rtx_info = detect_rtx_hdr_engine()
+    if not rtx_info.get("available"):
+        raise ConversionError(rtx_info.get("reason") or "未检测到可用的 NVIDIA RTX AI HDR 外置引擎。")
+
+    p = source_properties(info)
+    w, h = dimensions(p, "original")
+    out_ext = output.suffix.lower()
+    container = "mkv" if out_ext == ".mkv" else "mp4"
+    is_mkv = container == "mkv"
+
+    all_audio = _audio_streams(info)
+    if opts.audio_streams is None:
+        selected_audio = all_audio
+    else:
+        wanted_a = set(opts.audio_streams)
+        selected_audio = [s for s in all_audio if s["index"] in wanted_a]
+    if opts.audio_effect == "surround":
+        if not selected_audio:
+            raise ConversionError("原片没有音轨（或未勾选音轨），无法添加环绕音效。")
+        active_audio = [selected_audio[0]]
+    else:
+        active_audio = selected_audio
+
+    all_subs = _subtitle_streams(info)
+    if opts.subtitle_streams is None:
+        raw_subs = all_subs
+    else:
+        wanted_s = set(opts.subtitle_streams)
+        raw_subs = [s for s in all_subs if s["index"] in wanted_s]
+    if is_mkv:
+        selected_subs = raw_subs
+        skipped_subs = []
+    else:
+        selected_subs = [s for s in raw_subs if _subtitle_codec_mp4_supported(s.get("codec_name"))]
+        skipped_subs = [s for s in raw_subs if s not in selected_subs]
+
+    copy_attachments = bool(
+        is_mkv
+        and any(str(s.get("codec_name") or "").lower() in ("ass", "ssa") for s in selected_subs)
+        and any(s.get("codec_type") == "attachment" for s in info.get("streams", []))
+    )
+
+    size_budget = None
+    if opts.quality == "source-size":
+        size_budget = _source_size_budget(opts, info, p["duration"], active_audio, selected_subs,
+                                          container, copy_attachments)
+
+    max_lum = max(400, min(1500, int(round(opts.rtx_max_luminance))))
+    mid_gray = max(10, min(50, int(round(opts.rtx_middle_gray))))
+    contrast = max(0, min(200, int(round(opts.rtx_contrast))))
+    saturation = max(0, min(200, int(round(opts.rtx_saturation))))
+    fall_int = int(round(max(160, min(max_lum, max_lum * 0.28))))
+    content_light_str = f"{max_lum},{fall_int}"
+    mastering_str = (
+        f"G(8500,39850)B(6550,2300)R(35400,14600)WP(15635,16450)L({max_lum * 10000},1)"
+        if max_lum > 1000 else MASTERING_DISPLAY
+    )
+
+    timed_mkv = is_mkv and opts.duration is not None
+    clip_length = opts.duration
+    if timed_mkv and p["duration"] > opts.start:
+        clip_length = min(clip_length, p["duration"] - opts.start)
+    end = min(p["duration"], opts.start + (opts.duration or float("inf")))
+    expected_duration = max(0.0, end - max(opts.start, _video_offset(info, video_stream(info))))
+    total = expected_duration if math.isfinite(expected_duration) else 0.0
+
+    started = time.monotonic()
+    state_lock = threading.Lock()
+    paused_total = 0.0
+    pause_started_at: float | None = None
+    is_paused = False
+
+    def active_elapsed() -> float:
+        now = time.monotonic()
+        with state_lock:
+            extra = max(0.0, now - pause_started_at) if pause_started_at is not None else 0.0
+            return max(0.0, now - started - paused_total - extra)
+
+    def _run_watched(cmd: list[str], cwd: Path, log_path: Path, stage_msg: str,
+                     pct_start: float, pct_end: float, allow_partial_abort: bool = True):
+        nonlocal is_paused, pause_started_at, paused_total
+        proc = None
+        last_pct = pct_start
+
+        def _resume():
+            nonlocal is_paused, pause_started_at, paused_total
+            with state_lock:
+                was = is_paused
+            if was and proc:
+                resume_process(proc.pid)
+                with state_lock:
+                    if pause_started_at is not None:
+                        paused_total += max(0.0, time.monotonic() - pause_started_at)
+                        pause_started_at = None
+                    is_paused = False
+                return True
+            return False
+
+        try:
+            proc = subprocess.Popen(
+                cmd, cwd=cwd, stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding="utf-8", errors="replace",
+                creationflags=CREATE_NO_WINDOW,
+            )
+
+            def watch():
+                nonlocal is_paused, pause_started_at
+                while proc.poll() is None:
+                    if cancel.is_set() or (allow_partial_abort and keep_partial.is_set()):
+                        _resume()
+                        if proc.poll() is None:
+                            try:
+                                proc.terminate()
+                            except OSError:
+                                pass
+                        return
+                    if pause.is_set():
+                        with state_lock:
+                            already = is_paused
+                        if not already and suspend_process(proc.pid):
+                            with state_lock:
+                                is_paused = True
+                                pause_started_at = time.monotonic()
+                            callback(dict(stage="paused", percent=last_pct,
+                                          elapsed=round(active_elapsed(), 2),
+                                          message="已暂停转换，点击“继续”可恢复编码。"))
+                    else:
+                        if _resume():
+                            callback(dict(stage="resumed", percent=last_pct,
+                                          elapsed=round(active_elapsed(), 2),
+                                          message=stage_msg))
+                    time.sleep(.08)
+
+            watcher = threading.Thread(target=watch, daemon=True)
+            watcher.start()
+            captured = []
+            for raw_line in proc.stdout:
+                captured.append(raw_line)
+                m_pct = re.search(r"(\d+(?:\.\d+)?)\s*%", raw_line)
+                if m_pct:
+                    frac = max(0.0, min(1.0, float(m_pct.group(1)) / 100.0))
+                    last_pct = max(last_pct, pct_start + (pct_end - pct_start) * frac)
+                    callback(dict(stage="encoding", percent=round(last_pct, 1),
+                                  elapsed=round(active_elapsed(), 2),
+                                  message=stage_msg))
+                elif total > 0 and p["fps"] > 0:
+                    m_fr = re.search(r"\bframe\s*[:=]\s*(\d+)", raw_line, re.I)
+                    if m_fr:
+                        frac = max(0.0, min(1.0, int(m_fr.group(1)) / max(1.0, total * p["fps"])))
+                        last_pct = max(last_pct, pct_start + (pct_end - pct_start) * frac)
+                        callback(dict(stage="encoding", percent=round(last_pct, 1),
+                                      elapsed=round(active_elapsed(), 2),
+                                      message=stage_msg))
+            code = proc.wait()
+            watcher.join(timeout=1)
+            with state_lock:
+                if pause_started_at is not None:
+                    paused_total += max(0.0, time.monotonic() - pause_started_at)
+                    pause_started_at = None
+                is_paused = False
+            log_text = "".join(captured)
+            log_path.write_text(log_text, encoding="utf-8", errors="replace")
+            if cancel.is_set():
+                raise Cancelled("转换已取消，原片保留。")
+            if allow_partial_abort and keep_partial.is_set():
+                raise Cancelled("NVIDIA RTX AI 外置引擎不支持中途保留片段，已停止转换，原片保留。")
+            if code:
+                raise ConversionError("NVIDIA RTX AI HDR 处理失败：\n" + log_text[-4000:])
+        finally:
+            if proc and proc.poll() is None:
+                _resume()
+                proc.terminate()
+                proc.wait(timeout=15)
+            if proc and proc.stdout:
+                proc.stdout.close()
+
+    rtx_params = dict(
+        max_luminance=max_lum,
+        middle_gray=mid_gray,
+        contrast=contrast,
+        saturation=saturation,
+    )
+    if opts.quality == "source-size" and size_budget:
+        qc_desc = f"RTX TrueHDR NVENC VBR {size_budget['video_bps']} bit/s"
+        rtx_preset = "p6"
+    else:
+        preset_map = {"fast": ("p2", "25"), "standard": ("p5", "23"), "fine": ("p6", "21")}
+        rtx_preset, rtx_qp = preset_map[opts.quality]
+        qc_desc = f"RTX TrueHDR NVENC ConstQP {rtx_qp}"
+
+    temporary = output.with_name(f".{output.stem}.{uuid.uuid4().hex[:10]}.part{out_ext}")
+    with tempfile.TemporaryDirectory(prefix="sdr2hdr-rtx-") as cache:
+        cache_path = Path(cache)
+        rtx_input = source
+        if opts.start > 0 or clip_length is not None:
+            rtx_input = cache_path / "rtx_clip_in.mp4"
+            trim_cmd = [find_tool("ffmpeg"), "-hide_banner", "-loglevel", "warning", "-y"]
+            if opts.start:
+                trim_cmd += ["-ss", str(opts.start)]
+            trim_cmd += ["-i", str(source)]
+            if clip_length is not None:
+                trim_cmd += ["-t", str(clip_length)]
+            trim_cmd += [
+                "-map", f"0:{p['stream_index']}", "-an", "-sn", "-dn",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "12",
+                "-pix_fmt", "yuv420p", "-fps_mode", "passthrough",
+                str(rtx_input),
+            ]
+            callback(dict(stage="encoding", percent=1, elapsed=round(active_elapsed(), 2),
+                          message="正在截取试转片段送入 NVIDIA RTX AI HDR 引擎…"))
+            _run_watched(trim_cmd, cache_path, cache_path / "trim.log",
+                         "正在截取试转片段送入 NVIDIA RTX AI HDR 引擎…", 1.0, 8.0)
+
+        rtx_raw_out = cache_path / "rtx_truehdr_video.mp4"
+        rtx_cmd = build_rtx_hdr_command(
+            opts, rtx_info["exe_path"], str(rtx_input), str(rtx_raw_out),
+            target_bps=size_budget["video_bps"] if size_budget else None,
+        )
+        rtx_stage_msg = f"正在使用 NVIDIA RTX AI HDR（TrueHDR · {max_lum} nit）推理并编码…"
+        plan = dict(
+            source=p, width=w, height=h, preset=rtx_preset, crf=None,
+            size_budget=size_budget,
+            curve_params=None,
+            rtx_params=rtx_params,
+            background_mode=bool(opts.background_mode),
+            container=container,
+            lossless_video=False,
+            encoder_requested="rtx_hdr",
+            encoder="rtx_hdr",
+            video_codec="hevc_nvenc (RTXVideoProcessor)",
+            encoder_label="NVIDIA RTX AI HDR (TrueHDR)",
+            hardware_accelerated=True,
+            gpu_filter=True,
+            fast_hw_filter=False,
+            vulkan_hwdec=False,
+            vulkan_zero_copy=False,
+            multipass=False,
+            qsv_extbrc=False,
+            encoder_note=f"已启用外置 NVIDIA RTX AI HDR 引擎（峰值 {max_lum} nit / 中灰 {mid_gray} / 对比度 {contrast} / 饱和度 {saturation}）",
+            quality_control=qc_desc,
+            audio="pending",
+            audio_tracks=[],
+            audio_effect=opts.audio_effect,
+            audio_filter=SURROUND_FILTER if opts.audio_effect == "surround" else None,
+            subtitles="none",
+            selected_audio_indices=[s["index"] for s in active_audio],
+            selected_subtitle_indices=[s["index"] for s in selected_subs],
+            skipped_subtitle_indices=[s["index"] for s in skipped_subs],
+            video_operation="sdr_to_hdr",
+            hdr_style="rtx_hdr",
+            dolby_vision=None,
+            dv_bsf=None,
+            mastering_display=mastering_str,
+            content_light=content_light_str,
+            nominal_peak_nits=max_lum,
+            clipped_stream_copy=False,
+            timed_mkv=timed_mkv,
+            require_limited_range=True,
+            require_matrix_metadata=True,
+            require_mastering_metadata=True,
+            require_content_light_metadata=True,
+            expect_audio=False,
+            expected_audio_count=0,
+            expected_video_duration=expected_duration if math.isfinite(expected_duration) else None,
+        )
+        callback(dict(stage="encoding", percent=8 if rtx_input != source else 0, plan=plan, message=rtx_stage_msg))
+        _run_watched(rtx_cmd, Path(rtx_info["exe_path"]).parent, cache_path / "rtx.log",
+                     rtx_stage_msg, 8.0 if rtx_input != source else 2.0, 90.0)
+        if not rtx_raw_out.is_file() or rtx_raw_out.stat().st_size == 0:
+            raise ConversionError("NVIDIA RTX AI HDR 引擎未生成有效输出视频文件。")
+
+        remux_cmd = [
+            find_tool("ffmpeg"), "-hide_banner", "-loglevel", "warning", "-n",
+            "-mastering_display:0", mastering_str,
+            "-content_light:0", content_light_str,
+            "-i", str(rtx_raw_out),
+        ]
+        if opts.start:
+            remux_cmd += ["-ss", str(opts.start)]
+        remux_cmd += ["-i", str(source)]
+        if clip_length is not None:
+            remux_cmd += ["-t", str(clip_length)]
+        remux_cmd += ["-map", "0:v:0"]
+        for s in active_audio:
+            remux_cmd += ["-map", f"1:{s['index']}"]
+        for s in selected_subs:
+            remux_cmd += ["-map", f"1:{s['index']}"]
+        if copy_attachments:
+            remux_cmd += ["-map", "1:t?"]
+        remux_cmd += ["-map_metadata", "-1", "-map_chapters", "-1"]
+        for out_i, s in enumerate(active_audio):
+            remux_cmd += [f"-map_metadata:s:a:{out_i}", f"1:s:{s['index']}"]
+        for out_i, s in enumerate(selected_subs):
+            remux_cmd += [f"-map_metadata:s:s:{out_i}", f"1:s:{s['index']}"]
+        remux_cmd += [
+            "-c:v", "copy", "-bsf:v", VULKAN_HDR10_METADATA_BSF,
+            "-color_primaries", "bt2020", "-color_trc", "smpte2084",
+            "-colorspace", "bt2020nc", "-color_range", "tv",
+        ]
+        if not is_mkv:
+            remux_cmd += ["-tag:v", "hvc1"]
+
+        audio_tracks = []
+        if opts.audio_effect == "surround":
+            remux_cmd += ["-af", SURROUND_FILTER, "-c:a", "aac", "-b:a", "320k", "-ar", "48000", "-ac", "2"]
+            audio_summary = "aac"
+            audio_tracks = [dict(index=0, stream_index=active_audio[0]["index"], mode="aac", channels=2,
+                                 source_codec=active_audio[0].get("codec_name"))]
+            first_dur = _known_duration(active_audio[0].get("duration"), p["duration"])
+            expect_audio = bool(not first_dur or first_dur > opts.start)
+        elif not active_audio:
+            remux_cmd += ["-an"]
+            audio_summary = "none"
+            expect_audio = False
+        else:
+            copy_flags = [_audio_stream_copyable(s, container) for s in active_audio]
+            for idx, (s, can_copy) in enumerate(zip(active_audio, copy_flags)):
+                ch = _finite_number(s.get("channels"))
+                ch_out = int(round(ch)) if ch is not None and ch > 0 else None
+                if can_copy:
+                    audio_tracks.append(dict(index=idx, stream_index=s["index"], mode="copy", channels=ch_out,
+                                             source_codec=s.get("codec_name")))
+                else:
+                    out_ch = min(8, ch_out) if ch_out is not None else None
+                    audio_tracks.append(dict(index=idx, stream_index=s["index"], mode="aac", channels=out_ch,
+                                             source_codec=s.get("codec_name")))
+            if all(copy_flags):
+                remux_cmd += ["-c:a", "copy"]
+                audio_summary = "copy"
+            else:
+                for idx, (s, can_copy) in enumerate(zip(active_audio, copy_flags)):
+                    if can_copy:
+                        remux_cmd += [f"-c:a:{idx}", "copy"]
+                    else:
+                        ch = _finite_number(s.get("channels"))
+                        remux_cmd += [
+                            f"-c:a:{idx}", "aac",
+                            f"-b:a:{idx}", _aac_bitrate_for_channels(ch),
+                            f"-ar:a:{idx}", "48000",
+                        ]
+                        if ch is not None and ch > 8:
+                            remux_cmd += [f"-ac:a:{idx}", "8"]
+                audio_summary = "copy+aac" if any(copy_flags) else "aac"
+            expect_audio = any(
+                (_known_duration(s.get("duration"), p["duration"]) == 0
+                 or _known_duration(s.get("duration"), p["duration"]) > opts.start)
+                for s in active_audio
+            )
+
+        if not selected_subs:
+            remux_cmd += ["-sn"]
+            sub_summary = "none"
+        elif is_mkv:
+            remux_cmd += ["-c:s", "copy"]
+            sub_summary = "copy"
+        else:
+            remux_cmd += ["-c:s", "mov_text"]
+            sub_summary = "mov_text"
+        if copy_attachments:
+            remux_cmd += ["-c:t", "copy"]
+
+        if timed_mkv:
+            if opts.start:
+                for track in audio_tracks:
+                    if track["mode"] == "copy":
+                        remux_cmd += [f"-bsf:a:{track['index']}", "noise=drop='lte(pts+duration,0)'"]
+            end_expr = f"{clip_length:.9f}/TB"
+            subtitle_filter = (
+                "noise=drop='lte(pts+duration,0)*gt(duration,0)',"
+                "setts=pts='max(PTS,0)':dts='max(DTS,0)':"
+                f"duration='if(gt(DURATION,0),max(0,min(PTS+DURATION,{end_expr})-max(PTS,0)),DURATION)'"
+            )
+            for index, subtitle in enumerate(selected_subs):
+                if _subtitle_codec_mp4_supported(subtitle.get("codec_name")):
+                    remux_cmd += [f"-bsf:s:{index}", subtitle_filter]
+
+        if not is_mkv:
+            remux_cmd += ["-movflags", "+faststart+write_colr"]
+        remux_cmd += [str(temporary)]
+
+        plan["audio"] = audio_summary
+        plan["audio_tracks"] = audio_tracks
+        plan["subtitles"] = sub_summary
+        plan["expect_audio"] = expect_audio
+        plan["expected_audio_count"] = len(active_audio) if expect_audio else 0
+
+        try:
+            remux_msg = "正在封包 HDR10 静态元数据、音轨与字幕…"
+            callback(dict(stage="encoding", percent=92, elapsed=round(active_elapsed(), 2), message=remux_msg))
+            _run_watched(remux_cmd, cache_path, cache_path / "remux.log", remux_msg, 92.0, 98.0, allow_partial_abort=False)
+            callback(dict(stage="verifying", percent=99, elapsed=round(active_elapsed(), 2),
+                          message="正在检查 HDR、色深和编码标记…"))
+            validation = validate_export(temporary, plan)
+            if cancel.is_set():
+                raise Cancelled("转换已取消，原片保留。")
+            publish_without_overwrite(temporary, output)
+            validation["format"]["filename"] = str(output)
+            result = dict(
+                tool_version=VERSION,
+                algorithm=RTX_HDR_ALGORITHM_ID,
+                source=str(source),
+                output=str(output),
+                options=dataclasses.asdict(opts),
+                plan=plan,
+                validation=validation,
+                elapsed_seconds=round(active_elapsed(), 2),
+                partial=False,
+                stopped_early=False,
+                skipped_lossless_verify=False,
+                encoder="rtx_hdr",
+                video_codec=plan["video_codec"],
+                hardware_accelerated=True,
+                gpu_filter=True,
+                vulkan_hwdec=False,
+                multipass=False,
+                hdr_style="rtx_hdr",
+                dolby_vision=None,
+                method=f"External NVIDIA RTX Video HDR (TrueHDR AI Tensor Cores: peak {max_lum} nits, middle gray {mid_gray}, contrast {contrast}, saturation {saturation}) + FFmpeg HDR10 remux",
+                video_encoding=f"RTXVideoProcessor NVENC ({qc_desc})",
+                audio_effect_description=(
+                    "Stereo spatial enhancement through channel widening, short cross delay and peak limiting. AAC audio is re-encoded."
+                    if opts.audio_effect == "surround" else
+                    "All original audio streams retained losslessly via stream copy when supported by the target container, with channel-preserving AAC fallback."
+                ),
+                nominal_mastering_target=f"BT.2020 / D65 / {max_lum} nits mastering container aligned to RTX TrueHDR max luminance",
+                declared_light_bounds=f"{content_light_str} nits declared MaxCLL/MaxFALL matching RTX TrueHDR target ceiling",
+                fidelity_limit="AI inverse tone mapping is performed by NVIDIA's external RTX Video HDR (TrueHDR) Tensor Core engine. Output reflects NVIDIA's proprietary neural model and user-configured TrueHDR parameters.",
+            )
+            if plan.get("size_budget"):
+                actual = output.stat().st_size
+                target = plan["size_budget"]["target_bytes"]
+                result["size_result"] = dict(actual_bytes=actual, target_bytes=target, ratio=actual / target)
+            report = output.with_suffix(".hdr.json")
+            try:
+                with report.open("x", encoding="utf-8") as f:
+                    json.dump(result, f, ensure_ascii=False, indent=2)
+            except OSError:
+                pass
+            callback(dict(stage="done", percent=100, partial=False, skipped_lossless_verify=False,
+                          elapsed=result["elapsed_seconds"],
+                          message="NVIDIA RTX AI HDR 视频已导出并通过文件检查。",
+                          result=result))
+            return result
+        finally:
+            if temporary.exists():
+                temporary.unlink()
+
+
 def convert(opts: Options, callback: Callable[[dict], None] | None = None,
             cancel: threading.Event | None = None,
             keep_partial: threading.Event | None = None,
@@ -2268,6 +3145,10 @@ def convert(opts: Options, callback: Callable[[dict], None] | None = None,
     opts = dataclasses.replace(opts, source=str(source), output=str(output))
     info = probe(source)
     output.parent.mkdir(parents=True, exist_ok=True)
+    dv_info = None if opts.copy_hdr_video else detect_dolby_vision(info, source)
+    if not opts.copy_hdr_video and dv_info is None and opts.hdr_style == "rtx_hdr":
+        return _convert_rtx_hdr(opts, source, output, info, callback, cancel, keep_partial, pause)
+
     process = None
     temporary = output.with_name(f".{output.stem}.{uuid.uuid4().hex[:10]}.part{out_ext}")
     started = time.monotonic()
@@ -2286,21 +3167,23 @@ def convert(opts: Options, callback: Callable[[dict], None] | None = None,
     with tempfile.TemporaryDirectory(prefix="sdr2hdr-") as cache:
         cache_path = Path(cache)
         log_path = cache_path / "ffmpeg.log"
-        dv_info = None if opts.copy_hdr_video else detect_dolby_vision(info, source)
         command, plan = build_command(opts, info, temporary, dv_info=dv_info)
         if plan["video_operation"] == "sdr_to_hdr":
             style_key = plan.get("hdr_style")
+            curve_params = plan.get("curve_params")
             if plan.get("gpu_filter"):
                 if style_key == "balanced":
-                    write_balanced_shader(cache_path / STYLE_SHADER_NAMES["balanced"], plan["source"]["primaries"])
+                    write_balanced_shader(cache_path / STYLE_SHADER_NAMES["balanced"],
+                                          plan["source"]["primaries"], curve_params=curve_params)
                 elif style_key == "natural":
-                    write_natural_shader(cache_path / STYLE_SHADER_NAMES["natural"], plan["source"]["primaries"])
+                    write_natural_shader(cache_path / STYLE_SHADER_NAMES["natural"],
+                                         plan["source"]["primaries"], curve_params=curve_params)
                 else:
                     write_vivid_shader(cache_path / STYLE_SHADER_NAMES["vivid"], plan["source"]["matrix"])
             elif style_key == "balanced":
-                write_balanced_lut(cache_path / STYLE_LUT_NAMES["balanced"])
+                write_balanced_lut(cache_path / STYLE_LUT_NAMES["balanced"], curve_params=curve_params)
             elif style_key == "natural":
-                write_natural_lut(cache_path / STYLE_LUT_NAMES["natural"])
+                write_natural_lut(cache_path / STYLE_LUT_NAMES["natural"], curve_params=curve_params)
             else:
                 write_curve(cache_path / STYLE_LUT_NAMES["vivid"])
         total = min(opts.duration or float("inf"), max(0, plan["source"]["duration"] - opts.start))
@@ -2489,31 +3372,35 @@ def convert(opts: Options, callback: Callable[[dict], None] | None = None,
                 light_desc = f"{peak_nits}/1000 nits declared HDR10 static bounds; not per-frame measured MaxFALL"
                 fidelity_desc = "Dolby Vision metadata is applied and converted into static 10-bit PQ/BT.2020 HDR10 via libplacebo. Online platform transcoding is outside this tool."
             elif plan.get("hdr_style") == "balanced":
+                cp = plan.get("curve_params") or resolve_curve_params("balanced")
+                g_val, b_val, p_val = cp["gamma"], cp["base_nits"], cp["peak_int"]
                 algorithm_desc = BALANCED_ALGORITHM_ID
                 if plan.get("gpu_filter"):
                     dec_prefix = "Vulkan hwdec + " if plan.get("vulkan_hwdec") else ""
-                    method_desc = f"{dec_prefix}libplacebo GPU GLSL MAIN shader (Gamma 2.2 BT.709->BT.2020 zero-trough balanced 1000 nits -> PQ) + 10-bit HEVC ({plan['video_codec']})"
+                    method_desc = f"{dec_prefix}libplacebo GPU GLSL MAIN shader (Gamma {g_val:.2f} BT.709->BT.2020 zero-trough balanced {p_val} nits -> PQ) + 10-bit HEVC ({plan['video_codec']})"
                 elif plan.get("fast_hw_filter"):
-                    method_desc = f"Multi-threaded SIMD zscale (ordered dither, direct p010le) + Gamma 2.2 balanced 49^3 tetrahedral 3D LUT + 10-bit HEVC ({plan['video_codec']})"
+                    method_desc = f"Multi-threaded SIMD zscale (ordered dither, direct p010le) + Gamma {g_val:.2f} balanced 49^3 tetrahedral 3D LUT + 10-bit HEVC ({plan['video_codec']})"
                 else:
-                    method_desc = f"Gamma 2.2 linear BT.709->BT.2020 zero-trough balanced luminance-preserving 49^3 tetrahedral 3D LUT + spline36 + 10-bit HEVC ({plan['video_codec']})"
+                    method_desc = f"Gamma {g_val:.2f} linear BT.709->BT.2020 zero-trough balanced luminance-preserving 49^3 tetrahedral 3D LUT + spline36 + 10-bit HEVC ({plan['video_codec']})"
                 video_enc_desc = f"{plan['video_codec']} true lossless" if plan["lossless_video"] else f"{plan['video_codec']} ({plan['quality_control']})"
-                mastering_desc = "BT.2020 / D65 / 1000 nits mastering container; curve peak aligned to 1000 nits"
-                light_desc = "1000/260 nits declared MaxCLL/MaxFALL matching balanced curve ceiling (1000 nits) and diffuse reference (~235 nits)"
-                fidelity_desc = "Colorimetric Gamma 2.2 BT.709-to-BT.2020 zero-trough mapping keeps pure blacks at 0 nits while preserving legible shadow detail, natural skin tones, crisp cloud/snow highlight gradation, and full 1000-nit specular punch. Lost SDR detail cannot be synthesized. Online platform transcoding is outside this tool."
+                mastering_desc = f"BT.2020 / D65 / {max(1000, p_val)} nits mastering container; curve peak aligned to {p_val} nits"
+                light_desc = f"{cp['content_light'].replace(',', '/')} nits declared MaxCLL/MaxFALL matching balanced curve ceiling ({p_val} nits) and diffuse reference (~{b_val:.0f} nits)"
+                fidelity_desc = "Colorimetric BT.709-to-BT.2020 zero-trough mapping keeps pure blacks at 0 nits while preserving legible shadow detail, natural skin tones, crisp cloud/snow highlight gradation, and full specular punch. Lost SDR detail cannot be synthesized. Online platform transcoding is outside this tool."
             elif plan.get("hdr_style") == "natural":
+                cp = plan.get("curve_params") or resolve_curve_params("natural")
+                g_val, b_val, p_val = cp["gamma"], cp["base_nits"], cp["peak_int"]
                 algorithm_desc = NATURAL_ALGORITHM_ID
                 if plan.get("gpu_filter"):
                     dec_prefix = "Vulkan hwdec + " if plan.get("vulkan_hwdec") else ""
-                    method_desc = f"{dec_prefix}libplacebo GPU GLSL MAIN shader (BT.1886 BT.709->BT.2020 luminance-preserving 450 nits -> PQ) + 10-bit HEVC ({plan['video_codec']})"
+                    method_desc = f"{dec_prefix}libplacebo GPU GLSL MAIN shader (Gamma {g_val:.2f} BT.709->BT.2020 luminance-preserving {p_val} nits -> PQ) + 10-bit HEVC ({plan['video_codec']})"
                 elif plan.get("fast_hw_filter"):
-                    method_desc = f"Multi-threaded SIMD zscale (ordered dither, direct p010le) + BT.1886 natural 49^3 tetrahedral 3D LUT + 10-bit HEVC ({plan['video_codec']})"
+                    method_desc = f"Multi-threaded SIMD zscale (ordered dither, direct p010le) + Gamma {g_val:.2f} natural 49^3 tetrahedral 3D LUT + 10-bit HEVC ({plan['video_codec']})"
                 else:
-                    method_desc = f"BT.1886 linear BT.709->BT.2020 luminance-preserving 49^3 tetrahedral 3D LUT + spline36 + 10-bit HEVC ({plan['video_codec']})"
+                    method_desc = f"Gamma {g_val:.2f} linear BT.709->BT.2020 luminance-preserving 49^3 tetrahedral 3D LUT + spline36 + 10-bit HEVC ({plan['video_codec']})"
                 video_enc_desc = f"{plan['video_codec']} true lossless" if plan["lossless_video"] else f"{plan['video_codec']} ({plan['quality_control']})"
-                mastering_desc = "BT.2020 / D65 / 1000 nits mastering container; curve peak capped at 450 nits"
-                light_desc = "450/200 nits declared MaxCLL/MaxFALL matching highlight-protected curve ceiling (450 nits) and diffuse reference (~190 nits)"
-                fidelity_desc = "Colorimetric BT.709-to-BT.2020 mapping preserves chromaticity and diffuse skin tones while smoothly lifting specular highlights above knee to 450 nits. Lost SDR detail cannot be synthesized. Online platform transcoding is outside this tool."
+                mastering_desc = f"BT.2020 / D65 / {max(1000, p_val)} nits mastering container; curve peak capped at {p_val} nits"
+                light_desc = f"{cp['content_light'].replace(',', '/')} nits declared MaxCLL/MaxFALL matching highlight-protected curve ceiling ({p_val} nits) and diffuse reference (~{b_val:.0f} nits)"
+                fidelity_desc = "Colorimetric BT.709-to-BT.2020 mapping preserves chromaticity and diffuse skin tones while smoothly lifting specular highlights above knee. Lost SDR detail cannot be synthesized. Online platform transcoding is outside this tool."
             else:
                 algorithm_desc = ALGORITHM_ID
                 if plan.get("gpu_filter"):
@@ -2551,6 +3438,10 @@ def convert(opts: Options, callback: Callable[[dict], None] | None = None,
                           nominal_mastering_target=mastering_desc,
                           declared_light_bounds=light_desc,
                           fidelity_limit=fidelity_desc)
+            if plan.get("size_budget") and not is_partial:
+                actual = final_output.stat().st_size
+                target = plan["size_budget"]["target_bytes"]
+                result["size_result"] = dict(actual_bytes=actual, target_bytes=target, ratio=actual / target)
             report = final_output.with_suffix(".hdr.json")
             try:
                 with report.open("x", encoding="utf-8") as f:
@@ -2619,19 +3510,36 @@ def cli():
     parser.add_argument("source", nargs="?")
     parser.add_argument("output", nargs="?")
     parser.add_argument("--resolution", choices=["original", "1440", "2160"], default="original")
-    parser.add_argument("--quality", choices=["fast", "standard", "fine", "lossless"], default="standard")
-    parser.add_argument("--style", dest="hdr_style", choices=["balanced", "natural", "vivid"], default="balanced",
-                        help="SDR 转 HDR 风格：balanced 影院均衡高光（推荐电影·1000 nit），natural 柔和暗室保护（450 nit），vivid 高对比风格（原版·动漫）")
+    parser.add_argument("--quality", choices=["fast", "standard", "fine", "source-size", "lossless"], default="standard")
+    parser.add_argument("--style", dest="hdr_style", choices=list(ALL_HDR_STYLES), default="balanced",
+                        help="SDR 转 HDR 风格：balanced 影院均衡高光（推荐电影·1000 nit），natural 柔和暗室保护（450 nit），vivid 高对比风格（原版·动漫），rtx_hdr NVIDIA RTX AI HDR（需外置引擎）")
     parser.add_argument("--gpu-filter", choices=["auto", "on", "off", "simd"], default="auto",
-                        help="SDR 显卡有损编码：auto 优先 GPU 色彩并限制软件解码和滤镜线程，simd 使用多线程 CPU 滤镜，on 请求 Vulkan 滤镜，off 使用参考 CPU 滤镜")
+                        help="SDR 显卡有损编码：auto 优先全速 Vulkan/libplacebo 色彩管线，simd 使用多线程 CPU 滤镜，on 强制请求 Vulkan 滤镜，off 使用参考 CPU 滤镜")
     parser.add_argument("--multipass", action="store_true",
                         help="为 NVIDIA NVENC 有损档启用双遍分析（画质略优但耗时增加）")
-    parser.add_argument("--encoder", choices=["auto", "cpu", "nvenc", "qsv", "amf"], default="auto")
+    parser.add_argument("--background", dest="background_mode", action="store_true",
+                        help="后台低占用模式：限制解码与滤镜线程数（≤4 线程），为前台应用留出 CPU 空间")
+    parser.add_argument("--gamma", dest="curve_gamma", type=float, default=None,
+                        help="微调暗部通透度 Gamma（2.00–2.50，仅对 balanced / natural 生效）")
+    parser.add_argument("--base-nits", dest="curve_base_nits", type=float, default=None,
+                        help="微调基准亮度（140–300 nit，仅对 balanced / natural 生效）")
+    parser.add_argument("--peak-nits", dest="curve_peak_nits", type=float, default=None,
+                        help="微调峰值高光亮度（400–1500 nit，仅对 balanced / natural 生效）")
+    parser.add_argument("--rtx-max-luminance", type=int, default=1000,
+                        help="NVIDIA RTX AI HDR 峰值亮度（400–1500 nit，默认 1000）")
+    parser.add_argument("--rtx-middle-gray", type=int, default=25,
+                        help="NVIDIA RTX AI HDR 中灰参考（10–50，默认 25）")
+    parser.add_argument("--rtx-contrast", type=int, default=125,
+                        help="NVIDIA RTX AI HDR 对比度（0–200，默认 125）")
+    parser.add_argument("--rtx-saturation", type=int, default=100,
+                        help="NVIDIA RTX AI HDR 饱和度（0–200，默认 100）")
+    parser.add_argument("--encoder", choices=["auto", "cpu", "nvenc", "qsv", "amf", "vulkan"], default="auto")
     parser.add_argument("--dv-mode", choices=["auto", "strip", "reencode"], default="auto",
                         help="杜比视界模式：auto 自动选择（8.1/7 无损直剥，5/8.4 重编码），或手动指定 strip/reencode")
     parser.add_argument("--list-encoders", action="store_true", help="检测并列出当前环境可用的编码器")
     parser.add_argument("--list-dv-tools", action="store_true", help="检测并列出杜比视界转换所需 FFmpeg 组件状态")
     parser.add_argument("--list-gpu-filter", action="store_true", help="检测并列出 Vulkan/libplacebo GPU 色彩管线状态")
+    parser.add_argument("--list-rtx-hdr", action="store_true", help="检测并列出外置 NVIDIA RTX AI HDR 引擎状态")
     parser.add_argument("--start", type=float, default=0)
     parser.add_argument("--duration", type=float)
     parser.add_argument("--audio-effect", choices=["original", "surround"], default="original")
@@ -2649,8 +3557,11 @@ def cli():
         if args.list_gpu_filter:
             print(json.dumps(detect_gpu_filter(), ensure_ascii=False, indent=2), flush=True)
             return
+        if args.list_rtx_hdr:
+            print(json.dumps(detect_rtx_hdr_engine(), ensure_ascii=False, indent=2), flush=True)
+            return
         if not args.source or not args.output:
-            parser.error("请提供输入视频和输出路径（或使用 --list-encoders / --list-dv-tools / --list-gpu-filter 查看环境状态）。")
+            parser.error("请提供输入视频和输出路径（或使用 --list-encoders / --list-dv-tools / --list-gpu-filter / --list-rtx-hdr 查看环境状态）。")
         option_fields = {f.name for f in dataclasses.fields(Options)}
         kwargs = {k: v for k, v in vars(args).items() if k in option_fields}
         kwargs["audio_streams"] = _parse_track_selector(args.audio_tracks)

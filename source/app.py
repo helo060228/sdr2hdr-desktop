@@ -13,21 +13,32 @@ from tkinter import filedialog, messagebox, ttk
 import uuid
 
 from hdr_core import (
+    ALL_HARDWARE_ENCODERS,
+    BALANCED_BASE_NITS,
+    BALANCED_GAMMA,
+    BALANCED_PEAK_NITS,
     Cancelled,
     ConversionError,
     HARDWARE_PRIORITY,
+    NATURAL_BASE_NITS,
+    NATURAL_GAMMA,
+    NATURAL_PEAK_NITS,
     Options,
     VERSION,
     check_container_compatibility,
+    clear_rtx_hdr_cache,
     convert,
     default_preview_window,
     detect_dv_tools,
     detect_encoders,
     detect_gpu_filter,
+    detect_rtx_hdr_engine,
     estimate_eta_seconds,
     format_duration_clock,
     inspect_input,
     parse_timecode_seconds,
+    resolve_curve_params,
+    rtx_bin_directory,
     trigger_power_action,
 )
 
@@ -37,6 +48,7 @@ ENCODER_LABELS = {
     "NVIDIA 显卡 (NVENC)": "nvenc",
     "Intel 显卡 (QSV)": "qsv",
     "AMD 显卡 (AMF)": "amf",
+    "Vulkan 全显存零拷贝 (实验)": "vulkan",
     "CPU 软件编码 (x265)": "cpu",
 }
 
@@ -44,6 +56,7 @@ STYLE_LABELS = {
     "影院均衡高光（推荐电影·1000 nit）": "balanced",
     "柔和暗室保护（450 nit）": "natural",
     "高对比风格（原版·动漫）": "vivid",
+    "NVIDIA RTX AI HDR（外置引擎）": "rtx_hdr",
 }
 
 POWER_LABELS = {
@@ -56,6 +69,7 @@ QUALITY_LABELS = {
     "快速试转": "fast",
     "标准画质": "standard",
     "精细画质": "fine",
+    "接近原片大小（有损）": "source-size",
     "画面无损编码": "lossless",
 }
 
@@ -74,13 +88,20 @@ STYLE_SHORT = {
     "balanced": "影院1000nit",
     "natural": "柔和450nit",
     "vivid": "高对比",
+    "rtx_hdr": "RTX AI",
 }
 
 QUALITY_SHORT = {
     "fast": "快速",
     "standard": "标准",
     "fine": "精细",
+    "source-size": "近原片大小",
     "lossless": "无损",
+}
+
+STYLE_CURVE_DEFAULTS = {
+    "balanced": (BALANCED_GAMMA, BALANCED_BASE_NITS, BALANCED_PEAK_NITS),
+    "natural": (NATURAL_GAMMA, NATURAL_BASE_NITS, NATURAL_PEAK_NITS),
 }
 
 SURFACE_BG = "#ffffff"
@@ -108,6 +129,14 @@ class QueueTask:
     encoder: str = "auto"
     audio_effect: str = "original"
     multipass: bool = False
+    background_mode: bool = False
+    curve_gamma: float | None = None
+    curve_base_nits: float | None = None
+    curve_peak_nits: float | None = None
+    rtx_max_luminance: int = 1000
+    rtx_middle_gray: int = 25
+    rtx_contrast: int = 125
+    rtx_saturation: int = 100
     audio_streams: list[int] | None = None
     subtitle_streams: list[int] | None = None
     summary: str = ""
@@ -119,11 +148,23 @@ class QueueTask:
 
 def format_queue_task_summary(output: str, hdr_style: str, quality: str, resolution: str,
                               audio_effect: str, audio_streams: list[int] | None,
-                              subtitle_streams: list[int] | None) -> str:
+                              subtitle_streams: list[int] | None,
+                              curve_gamma: float | None = None,
+                              curve_base_nits: float | None = None,
+                              curve_peak_nits: float | None = None,
+                              rtx_max_luminance: int = 1000) -> str:
     """Build a compact human-readable parameter summary for a queued task row."""
     ext = Path(output).suffix.lstrip(".").upper() or "MP4"
     res_tag = {"original": "原尺寸", "1440": "2K", "2160": "4K"}.get(resolution, resolution)
-    parts = [ext, res_tag, STYLE_SHORT.get(hdr_style, hdr_style), QUALITY_SHORT.get(quality, quality)]
+    if hdr_style == "rtx_hdr":
+        style_tag = f"RTX AI({int(rtx_max_luminance)}nit)"
+    elif hdr_style in ("balanced", "natural") and any(v is not None for v in (curve_gamma, curve_base_nits, curve_peak_nits)):
+        cp = resolve_curve_params(hdr_style, curve_gamma, curve_base_nits, curve_peak_nits)
+        prefix = "影院" if hdr_style == "balanced" else "柔和"
+        style_tag = f"{prefix}{cp['peak_int']}nit(G{cp['gamma']:.2f})" if cp["customized"] else STYLE_SHORT[hdr_style]
+    else:
+        style_tag = STYLE_SHORT.get(hdr_style, hdr_style)
+    parts = [ext, res_tag, style_tag, QUALITY_SHORT.get(quality, quality)]
     if audio_effect == "surround":
         parts.append("环绕音效")
     elif audio_streams is not None:
@@ -300,10 +341,35 @@ class App:
         self.audio_effect = tk.StringVar(value="原声（保留）")
         self.power_action = tk.StringVar(value="无动作")
         self.multipass = tk.BooleanVar(value=False)
+        self.background_mode = tk.BooleanVar(value=False)
+
+        self.curve_gamma = tk.DoubleVar(value=BALANCED_GAMMA)
+        self.curve_base_nits = tk.DoubleVar(value=BALANCED_BASE_NITS)
+        self.curve_peak_nits = tk.DoubleVar(value=BALANCED_PEAK_NITS)
+        self.curve_gamma_text = tk.StringVar(value=f"{BALANCED_GAMMA:.2f}")
+        self.curve_base_text = tk.StringVar(value=f"{int(BALANCED_BASE_NITS)} nit")
+        self.curve_peak_text = tk.StringVar(value=f"{int(BALANCED_PEAK_NITS)} nit")
+        self.curve_summary_text = tk.StringVar()
+
+        self.rtx_max_luminance = tk.IntVar(value=1000)
+        self.rtx_middle_gray = tk.IntVar(value=25)
+        self.rtx_contrast = tk.IntVar(value=125)
+        self.rtx_saturation = tk.IntVar(value=100)
+        self.rtx_max_lum_text = tk.StringVar(value="1000 nit")
+        self.rtx_mid_gray_text = tk.StringVar(value="25")
+        self.rtx_contrast_text = tk.StringVar(value="125")
+        self.rtx_saturation_text = tk.StringVar(value="100")
+        self.rtx_status_text = tk.StringVar(value="正在检测外置 NVIDIA RTX AI HDR 引擎…")
+
+        self.advanced_expanded = False
+        self._updating_sliders = False
+        self._last_curve_style = "balanced"
+        self.advanced_controls = []
 
         self.detected_encoders = None
         self.dv_tools = None
         self.gpu_filter_caps = None
+        self.rtx_hdr_info = None
         self.input_kind = "sdr"
         self.input_dv = None
         self.input_info = None
@@ -338,6 +404,14 @@ class App:
         style.configure("Sub.TLabel", background=SURFACE_BG, foreground=TEXT_MUTED, font=("Microsoft YaHei UI", 9))
         style.configure("Percent.TLabel", background=SURFACE_BG, foreground=TEXT_PRIMARY, font=("Microsoft YaHei UI", 10, "bold"))
         style.configure("Section.TLabel", background=SURFACE_BG, foreground=TEXT_PRIMARY, font=("Microsoft YaHei UI", 10, "bold"))
+        style.configure("Panel.TLabel", background=PANEL_BG, foreground=TEXT_PRIMARY, font=("Microsoft YaHei UI", 9))
+        style.configure("PanelSub.TLabel", background=PANEL_BG, foreground=TEXT_MUTED, font=("Microsoft YaHei UI", 9))
+        style.configure("PanelBold.TLabel", background=PANEL_BG, foreground=TEXT_PRIMARY, font=("Microsoft YaHei UI", 9, "bold"))
+        style.configure("RtxOk.TLabel", background=PANEL_BG, foreground="#15803d", font=("Microsoft YaHei UI", 9, "bold"))
+        style.configure("RtxWarn.TLabel", background=PANEL_BG, foreground="#b45309", font=("Microsoft YaHei UI", 9, "bold"))
+        style.configure("Panel.TCheckbutton", background=PANEL_BG, foreground=TEXT_PRIMARY, font=("Microsoft YaHei UI", 9))
+        style.map("Panel.TCheckbutton", background=[("active", PANEL_BG)])
+        style.configure("Panel.Horizontal.TScale", background=PANEL_BG)
         style.configure("TButton", font=("Microsoft YaHei UI", 10), padding=(11, 6))
         style.configure("Small.TButton", font=("Microsoft YaHei UI", 9), padding=(8, 4))
         style.configure(
@@ -490,29 +564,149 @@ class App:
         self.controls += [c1, c_style, c2, c3, c4]
         self._font_inputs += [c1, c_style, c2, c3, c4, c_power]
 
-        # Track selector + NVENC multipass row
+        # Track selector + collapsible curve/advanced toggle + NVENC multipass row
         track_row = ttk.Frame(box)
         track_row.pack(fill="x", pady=(6, 4))
+        self.track_row = track_row
         ttk.Label(track_row, text="轨道保留", width=8).pack(side="left")
         track_summary_lbl = ttk.Label(track_row, textvariable=self.track_summary, style="Sub.TLabel")
         track_summary_lbl.pack(side="left", fill="x", expand=True, padx=(8, 10))
         c_mp = ttk.Checkbutton(track_row, text="NVENC 双遍分析 (更慢)", variable=self.multipass, command=self.update_encoding_note)
         c_mp.pack(side="right", padx=(10, 0))
+        self.advanced_toggle_button = ttk.Button(
+            track_row, text="▸ 曲线微调 / 高级", style="Small.TButton", command=self.toggle_advanced_panel
+        )
+        self.advanced_toggle_button.pack(side="right", padx=(8, 0))
         self.tracks_button = ttk.Button(track_row, text="勾选音轨 / 字幕…", command=self.open_track_selector, state="disabled")
         self.tracks_button.pack(side="right")
         self.multipass_check = c_mp
         self.controls.append(c_mp)
         self.track_summary_label = track_summary_lbl
 
+        # Collapsible Curve Fine-Tuning & Advanced / RTX AI Panel (packed directly after track_row when expanded -> zero ghost gap when collapsed)
+        self.advanced_border = tk.Frame(box, bg=BORDER_COLOR, padx=1, pady=1)
+        self.advanced_card = ttk.Frame(self.advanced_border, style="Panel.TFrame", padding=(12, 7, 12, 7))
+        self.advanced_card.pack(fill="x")
+
+        # Mode A: Curve 3-slider panel (balanced / natural)
+        self.curve_panel = ttk.Frame(self.advanced_card, style="Panel.TFrame")
+        curve_hdr = ttk.Frame(self.curve_panel, style="Panel.TFrame")
+        curve_hdr.pack(fill="x", pady=(0, 5))
+        self.reset_curve_btn = ttk.Button(
+            curve_hdr, text="恢复预设默认", style="Small.TButton", command=self.reset_curve_defaults
+        )
+        self.reset_curve_btn.pack(side="right", padx=(8, 0))
+        ttk.Label(
+            curve_hdr,
+            text="曲线微调（保持零凹陷单调，留默认即可直出；往左暗部更亮 / 往右黑位更沉）",
+            style="PanelBold.TLabel",
+        ).pack(side="left", fill="x", expand=True)
+
+        curve_grid = ttk.Frame(self.curve_panel, style="Panel.TFrame")
+        curve_grid.pack(fill="x")
+        for col in range(3):
+            curve_grid.columnconfigure(col, weight=1, uniform="curve")
+
+        def _make_slider_cell(parent, col, title, val_var, txt_var, lo, hi, cmd):
+            cell = ttk.Frame(parent, style="Panel.TFrame")
+            cell.grid(row=0, column=col, sticky="ew", padx=(0 if col == 0 else 14, 0))
+            top = ttk.Frame(cell, style="Panel.TFrame")
+            top.pack(fill="x")
+            ttk.Label(top, text=title, style="Panel.TLabel").pack(side="left")
+            ttk.Label(top, textvariable=txt_var, style="PanelBold.TLabel").pack(side="right")
+            sc = ttk.Scale(cell, from_=lo, to=hi, variable=val_var, orient="horizontal",
+                           style="Panel.Horizontal.TScale", command=cmd)
+            sc.pack(fill="x", pady=(2, 0))
+            return sc
+
+        self.gamma_scale = _make_slider_cell(
+            curve_grid, 0, "暗部通透 (Gamma)", self.curve_gamma, self.curve_gamma_text,
+            2.00, 2.50, self._on_gamma_slider
+        )
+        self.base_scale = _make_slider_cell(
+            curve_grid, 1, "基准亮度", self.curve_base_nits, self.curve_base_text,
+            140.0, 300.0, self._on_base_slider
+        )
+        self.peak_scale = _make_slider_cell(
+            curve_grid, 2, "峰值高光", self.curve_peak_nits, self.curve_peak_text,
+            400.0, 1500.0, self._on_peak_slider
+        )
+        ttk.Label(self.curve_panel, textvariable=self.curve_summary_text, style="PanelSub.TLabel").pack(anchor="w", pady=(4, 0))
+
+        # Mode B: Vivid fixed-curve notice
+        self.vivid_panel = ttk.Frame(self.advanced_card, style="Panel.TFrame")
+        ttk.Label(
+            self.vivid_panel,
+            text="高对比风格采用原版固定对数曲线，暂不支持曲线滑块微调；如需微调暗部或峰值亮度，请切换“影院均衡高光”或“柔和暗室保护”。",
+            style="PanelSub.TLabel",
+        ).pack(anchor="w")
+
+        # Mode C: NVIDIA RTX AI HDR (TrueHDR) 4-slider panel + setup guide (pack right buttons FIRST so long status text never clips them)
+        self.rtx_panel = ttk.Frame(self.advanced_card, style="Panel.TFrame")
+        rtx_hdr = ttk.Frame(self.rtx_panel, style="Panel.TFrame")
+        rtx_hdr.pack(fill="x", pady=(0, 5))
+        self.rtx_reset_btn = ttk.Button(rtx_hdr, text="恢复默认", style="Small.TButton", command=self.reset_rtx_defaults)
+        self.rtx_reset_btn.pack(side="right", padx=(6, 0))
+        self.rtx_redetect_btn = ttk.Button(rtx_hdr, text="重新检测", style="Small.TButton", command=self.redetect_rtx_engine)
+        self.rtx_redetect_btn.pack(side="right", padx=(6, 0))
+        self.rtx_guide_btn = ttk.Button(rtx_hdr, text="配置指引…", style="Small.TButton", command=self.open_rtx_setup_guide)
+        self.rtx_guide_btn.pack(side="right", padx=(8, 0))
+        self.rtx_status_label = ttk.Label(rtx_hdr, textvariable=self.rtx_status_text, style="RtxWarn.TLabel")
+        self.rtx_status_label.pack(side="left", fill="x", expand=True)
+
+        rtx_grid = ttk.Frame(self.rtx_panel, style="Panel.TFrame")
+        rtx_grid.pack(fill="x")
+        for col in range(4):
+            rtx_grid.columnconfigure(col, weight=1, uniform="rtx")
+
+        self.rtx_lum_scale = _make_slider_cell(
+            rtx_grid, 0, "峰值亮度", self.rtx_max_luminance, self.rtx_max_lum_text,
+            400, 1500, self._on_rtx_lum_slider
+        )
+        self.rtx_gray_scale = _make_slider_cell(
+            rtx_grid, 1, "中灰参考", self.rtx_middle_gray, self.rtx_mid_gray_text,
+            10, 50, self._on_rtx_gray_slider
+        )
+        self.rtx_contrast_scale = _make_slider_cell(
+            rtx_grid, 2, "对比度", self.rtx_contrast, self.rtx_contrast_text,
+            0, 200, self._on_rtx_contrast_slider
+        )
+        self.rtx_sat_scale = _make_slider_cell(
+            rtx_grid, 3, "饱和度", self.rtx_saturation, self.rtx_saturation_text,
+            0, 200, self._on_rtx_sat_slider
+        )
+
+        # Shared bottom row inside advanced panel: Background low-CPU throttling checkbox (hidden in RTX external-engine mode)
+        self.adv_footer = ttk.Frame(self.advanced_card, style="Panel.TFrame")
+        self.adv_footer.pack(fill="x", pady=(5, 0))
+        self.bg_mode_check = ttk.Checkbutton(
+            self.adv_footer,
+            text="后台低占用模式（限制解码与滤镜 ≤4 线程，边转码边使用电脑更流畅；关闭则满速）",
+            variable=self.background_mode,
+            style="Panel.TCheckbutton",
+            command=self._on_background_mode_changed,
+        )
+        self.bg_mode_check.pack(side="left")
+
+        self.advanced_controls = [
+            self.reset_curve_btn, self.gamma_scale, self.base_scale, self.peak_scale,
+            self.rtx_reset_btn, self.rtx_redetect_btn, self.rtx_lum_scale,
+            self.rtx_gray_scale, self.rtx_contrast_scale, self.rtx_sat_scale,
+            self.bg_mode_check,
+        ]
+        self.controls += self.advanced_controls
+
         self.encoding_note = tk.StringVar()
         enc_status_lbl = ttk.Label(box, textvariable=self.encoder_status, style="Sub.TLabel")
         enc_status_lbl.pack(anchor="w", pady=(2, 1))
         enc_note_lbl = ttk.Label(box, textvariable=self.encoding_note, style="Sub.TLabel")
         enc_note_lbl.pack(anchor="w", pady=(0, 2))
-        c_style.bind("<<ComboboxSelected>>", lambda e: self.update_encoding_note())
+        c_style.bind("<<ComboboxSelected>>", lambda e: self._on_style_selected())
         c2.bind("<<ComboboxSelected>>", lambda e: self.update_encoding_note())
         c3.bind("<<ComboboxSelected>>", lambda e: self.update_encoding_note())
         c4.bind("<<ComboboxSelected>>", lambda e: self.update_track_summary())
+        self._refresh_curve_summary()
+        self._sync_advanced_subpanel()
 
         div_mid = tk.Frame(box, bg=DIVIDER_BG, height=1)
         div_mid.pack(fill="x", pady=(4, 8))
@@ -681,6 +875,12 @@ class App:
         self.style.configure("Sub.TLabel", font=sub_font)
         self.style.configure("Percent.TLabel", font=bold_font)
         self.style.configure("Section.TLabel", font=bold_font)
+        self.style.configure("Panel.TLabel", font=sub_font)
+        self.style.configure("PanelSub.TLabel", font=sub_font)
+        self.style.configure("PanelBold.TLabel", font=("Microsoft YaHei UI", metrics["sub_font"], "bold"))
+        self.style.configure("RtxOk.TLabel", font=("Microsoft YaHei UI", metrics["sub_font"], "bold"))
+        self.style.configure("RtxWarn.TLabel", font=("Microsoft YaHei UI", metrics["sub_font"], "bold"))
+        self.style.configure("Panel.TCheckbutton", font=sub_font)
         self.style.configure("TCheckbutton", font=body_font)
         self.style.configure("TButton", font=body_font, padding=(metrics["btn_pad_x"], metrics["btn_pad_y"]))
         self.style.configure(
@@ -799,6 +999,295 @@ class App:
         finally:
             self._syncing = False
 
+    def _current_curve_overrides(self) -> tuple[float | None, float | None, float | None]:
+        style_key = STYLE_LABELS[self.hdr_style.get()]
+        if style_key not in STYLE_CURVE_DEFAULTS:
+            return (None, None, None)
+        def_g, def_b, def_p = STYLE_CURVE_DEFAULTS[style_key]
+        g = round(float(self.curve_gamma.get()), 2)
+        b = round(float(self.curve_base_nits.get()), 1)
+        p = round(float(self.curve_peak_nits.get()), 1)
+        return (
+            None if abs(g - def_g) < 1e-6 else g,
+            None if abs(b - def_b) < 1e-6 else b,
+            None if abs(p - def_p) < 1e-6 else p,
+        )
+
+    def _update_advanced_toggle_text(self):
+        arrow = "▾ 收起微调 / 高级" if self.advanced_expanded else "▸ 曲线微调 / 高级"
+        g_ov, b_ov, p_ov = self._current_curve_overrides()
+        has_custom = any(v is not None for v in (g_ov, b_ov, p_ov)) or bool(self.background_mode.get())
+        style_key = STYLE_LABELS[self.hdr_style.get()]
+        if style_key == "rtx_hdr":
+            tag = "（RTX 参数）"
+        elif has_custom:
+            tag = "（已调整）"
+        else:
+            tag = ""
+        self.advanced_toggle_button.configure(text=arrow + tag)
+
+    def _refresh_curve_summary(self):
+        style_key = STYLE_LABELS[self.hdr_style.get()]
+        if style_key not in STYLE_CURVE_DEFAULTS:
+            self._update_advanced_toggle_text()
+            return
+        g_ov, b_ov, p_ov = self._current_curve_overrides()
+        cp = resolve_curve_params(style_key, g_ov, b_ov, p_ov)
+        self.curve_gamma_text.set(f"{cp['gamma']:.2f}")
+        self.curve_base_text.set(f"{int(round(cp['base_nits']))} nit")
+        self.curve_peak_text.set(f"{cp['peak_int']} nit")
+        status_tag = "已自定义" if cp["customized"] else "预设默认"
+        self.curve_summary_text.set(
+            f"当前参数（{status_tag}）：Gamma {cp['gamma']:.2f} · 漫反射基准 {cp['base_nits']:.0f} nit · "
+            f"峰值 {cp['peak_int']} nit · 自动写入 MaxCLL/MaxFALL = {cp['content_light'].replace(',', '/')}"
+        )
+        self._update_advanced_toggle_text()
+
+    def _on_gamma_slider(self, val):
+        if self._updating_sliders:
+            return
+        snapped = round(float(val) * 20.0) / 20.0
+        self._updating_sliders = True
+        self.curve_gamma.set(snapped)
+        self._updating_sliders = False
+        self._refresh_curve_summary()
+        self.update_encoding_note()
+
+    def _on_base_slider(self, val):
+        if self._updating_sliders:
+            return
+        snapped = round(float(val) / 5.0) * 5.0
+        self._updating_sliders = True
+        self.curve_base_nits.set(snapped)
+        self._updating_sliders = False
+        self._refresh_curve_summary()
+        self.update_encoding_note()
+
+    def _on_peak_slider(self, val):
+        if self._updating_sliders:
+            return
+        snapped = round(float(val) / 50.0) * 50.0
+        self._updating_sliders = True
+        self.curve_peak_nits.set(snapped)
+        self._updating_sliders = False
+        self._refresh_curve_summary()
+        self.update_encoding_note()
+
+    def reset_curve_defaults(self):
+        style_key = STYLE_LABELS[self.hdr_style.get()]
+        def_g, def_b, def_p = STYLE_CURVE_DEFAULTS.get(style_key, (BALANCED_GAMMA, BALANCED_BASE_NITS, BALANCED_PEAK_NITS))
+        self._updating_sliders = True
+        self.curve_gamma.set(def_g)
+        self.curve_base_nits.set(def_b)
+        self.curve_peak_nits.set(def_p)
+        self._updating_sliders = False
+        self._refresh_curve_summary()
+        self.update_encoding_note()
+
+    def _on_rtx_lum_slider(self, val):
+        if self._updating_sliders:
+            return
+        snapped = int(round(float(val) / 50.0) * 50)
+        self._updating_sliders = True
+        self.rtx_max_luminance.set(snapped)
+        self._updating_sliders = False
+        self.rtx_max_lum_text.set(f"{snapped} nit")
+        self.update_encoding_note()
+
+    def _on_rtx_gray_slider(self, val):
+        if self._updating_sliders:
+            return
+        snapped = int(round(float(val)))
+        self._updating_sliders = True
+        self.rtx_middle_gray.set(snapped)
+        self._updating_sliders = False
+        self.rtx_mid_gray_text.set(str(snapped))
+
+    def _on_rtx_contrast_slider(self, val):
+        if self._updating_sliders:
+            return
+        snapped = int(round(float(val) / 5.0) * 5)
+        self._updating_sliders = True
+        self.rtx_contrast.set(snapped)
+        self._updating_sliders = False
+        self.rtx_contrast_text.set(str(snapped))
+
+    def _on_rtx_sat_slider(self, val):
+        if self._updating_sliders:
+            return
+        snapped = int(round(float(val) / 5.0) * 5)
+        self._updating_sliders = True
+        self.rtx_saturation.set(snapped)
+        self._updating_sliders = False
+        self.rtx_saturation_text.set(str(snapped))
+
+    def reset_rtx_defaults(self):
+        self._updating_sliders = True
+        self.rtx_max_luminance.set(1000)
+        self.rtx_middle_gray.set(25)
+        self.rtx_contrast.set(125)
+        self.rtx_saturation.set(100)
+        self._updating_sliders = False
+        self.rtx_max_lum_text.set("1000 nit")
+        self.rtx_mid_gray_text.set("25")
+        self.rtx_contrast_text.set("125")
+        self.rtx_saturation_text.set("100")
+        self.update_encoding_note()
+
+    def _on_background_mode_changed(self):
+        self._update_advanced_toggle_text()
+        self.update_encoding_note()
+
+    def _sync_rtx_status_banner(self):
+        info = self.rtx_hdr_info
+        if info is None:
+            self.rtx_status_text.set("正在检测外置 NVIDIA RTX AI HDR 引擎…")
+            self.rtx_status_label.configure(style="RtxWarn.TLabel")
+        elif info.get("available"):
+            self.rtx_status_text.set(f"● 已就绪：{Path(info['exe_path']).name} + nvngx_truehdr.dll（Tensor Core AI 推理）")
+            self.rtx_status_label.configure(style="RtxOk.TLabel")
+        elif not info.get("nvenc_available"):
+            self.rtx_status_text.set("○ 未就绪：需要支持 10-bit HEVC 的 NVIDIA RTX 20/30/40/50 系显卡")
+            self.rtx_status_label.configure(style="RtxWarn.TLabel")
+        elif info.get("exe_path") and not info.get("dll_found"):
+            self.rtx_status_text.set("○ 缺少 nvngx_truehdr.dll（点击右侧“配置指引…”放入 bin 文件夹）")
+            self.rtx_status_label.configure(style="RtxWarn.TLabel")
+        else:
+            self.rtx_status_text.set("○ 未安装外置组件（点击右侧“配置指引…”将 2 个文件放入 bin 文件夹）")
+            self.rtx_status_label.configure(style="RtxWarn.TLabel")
+
+    def _sync_advanced_subpanel(self):
+        for panel in (self.curve_panel, self.vivid_panel, self.rtx_panel, self.adv_footer):
+            panel.pack_forget()
+        style_key = STYLE_LABELS[self.hdr_style.get()]
+        if style_key in ("balanced", "natural"):
+            self.curve_panel.pack(fill="x")
+            self.adv_footer.pack(fill="x", pady=(5, 0))
+        elif style_key == "rtx_hdr":
+            self.rtx_panel.pack(fill="x")
+            self._sync_rtx_status_banner()
+        else:
+            self.vivid_panel.pack(fill="x")
+            self.adv_footer.pack(fill="x", pady=(5, 0))
+        self._update_advanced_toggle_text()
+
+    def _fit_window_height_for_drawer(self, expanding: bool):
+        if self._fullscreen or self.root.state() == "zoomed":
+            return
+        self.box.update_idletasks()
+        cur_w = self.root.winfo_width()
+        cur_h = self.root.winfo_height()
+        if cur_w <= 1 or cur_h <= 1:
+            return
+        screen_h = self.root.winfo_screenheight()
+        max_h = max(560, screen_h - 80)
+        if expanding:
+            self._pre_drawer_height = cur_h
+            req_h = self.box.winfo_reqheight() + int(round(10 * self.dpi_scale))
+            if req_h > cur_h:
+                self.root.geometry(f"{cur_w}x{min(req_h, max_h)}")
+        elif hasattr(self, "_pre_drawer_height") and self._pre_drawer_height:
+            target_h = max(self.box.winfo_reqheight() + int(round(8 * self.dpi_scale)), self._pre_drawer_height)
+            self._pre_drawer_height = None
+            self.root.geometry(f"{cur_w}x{min(target_h, max_h)}")
+
+    def toggle_advanced_panel(self, force: bool | None = None):
+        target = (not self.advanced_expanded) if force is None else bool(force)
+        if target == self.advanced_expanded:
+            return
+        self.advanced_expanded = target
+        if target:
+            self._sync_advanced_subpanel()
+            self.advanced_border.pack(fill="x", pady=(2, 6), after=self.track_row)
+        else:
+            self.advanced_border.pack_forget()
+        self._update_advanced_toggle_text()
+        self._fit_window_height_for_drawer(target)
+        self._last_box_size = None
+        self.root.after(10, self.sync_layout)
+
+    def _on_style_selected(self):
+        style_key = STYLE_LABELS[self.hdr_style.get()]
+        if style_key in STYLE_CURVE_DEFAULTS and style_key != self._last_curve_style:
+            self._last_curve_style = style_key
+            self.reset_curve_defaults()
+        if style_key == "rtx_hdr":
+            if self.resolution.get() != "保持原尺寸":
+                self.resolution.set("保持原尺寸")
+            if not self.advanced_expanded:
+                self.toggle_advanced_panel(force=True)
+        self._sync_advanced_subpanel()
+        self._refresh_curve_summary()
+        self.set_busy(self.running)
+        self.update_encoding_note()
+
+    def redetect_rtx_engine(self):
+        self.rtx_status_text.set("正在重新扫描外置 RTX AI HDR 组件…")
+        self.rtx_status_label.configure(style="RtxWarn.TLabel")
+
+        def worker():
+            try:
+                clear_rtx_hdr_cache()
+                rtx = detect_rtx_hdr_engine(force=True, detected_encoders=self.detected_encoders)
+                self.queue.put(dict(stage="rtx_detect", rtx_hdr=rtx))
+            except Exception as e:
+                self.queue.put(dict(stage="rtx_detect", error=str(e)))
+        threading.Thread(target=worker, daemon=True).start()
+
+    def open_rtx_setup_guide(self):
+        bin_dir = rtx_bin_directory()
+        dlg = tk.Toplevel(self.root)
+        dlg.title("配置 NVIDIA RTX AI HDR 外置引擎")
+        dlg.configure(bg=SURFACE_BG)
+        dlg.transient(self.root)
+        dlg.grab_set()
+        w = int(round(620 * self.dpi_scale))
+        h = int(round(410 * self.dpi_scale))
+        x = self.root.winfo_rootx() + max(20, (self.root.winfo_width() - w) // 2)
+        y = self.root.winfo_rooty() + max(20, (self.root.winfo_height() - h) // 2)
+        dlg.geometry(f"{w}x{h}+{x}+{y}")
+        dlg.minsize(int(round(520 * self.dpi_scale)), int(round(360 * self.dpi_scale)))
+
+        card = ttk.Frame(dlg, style="Card.TFrame", padding=(20, 16, 20, 16))
+        card.pack(fill="both", expand=True)
+
+        ttk.Label(card, text="如何启用 NVIDIA RTX AI HDR（TrueHDR 外置插件）", style="Section.TLabel").pack(anchor="w")
+        body_text = (
+            "由于 NVIDIA 官方 RTX Video SDK（nvngx_truehdr.dll）受专有许可限制，不能随本开源工具打包分发；"
+            "但本工具已内置自动探测与封包管线，放入所需文件即可一键体验 RTX Tensor Core 逐帧 AI 反色调映射。\n\n"
+            "硬件要求：NVIDIA RTX 20 / 30 / 40 / 50 系显卡（需较新 GeForce 驱动）。\n\n"
+            "配置步骤（2 步完成）：\n"
+            "1. 下载开源命令行工具 RTXVideoProcessor.exe（GitHub: DrC0ns0le/RTXVideoProcessor Releases）。\n"
+            "2. 从 NVIDIA 官方 RTX Video SDK 获取 nvngx_truehdr.dll，将上述两个文件放入下方同一目录：\n"
+        )
+        ttk.Label(card, text=body_text, style="TLabel", wraplength=w - 48, justify="left").pack(anchor="w", pady=(8, 4))
+
+        path_var = tk.StringVar(value=str(bin_dir))
+        path_entry = ttk.Entry(card, textvariable=path_var, state="readonly")
+        path_entry.pack(fill="x", pady=(0, 8))
+
+        status_var = tk.StringVar(value=self.rtx_status_text.get())
+        ttk.Label(card, textvariable=status_var, style="Sub.TLabel", wraplength=w - 48).pack(anchor="w", pady=(0, 12))
+
+        def open_bin():
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            os.startfile(str(bin_dir))
+
+        def recheck():
+            clear_rtx_hdr_cache()
+            rtx = detect_rtx_hdr_engine(force=True, detected_encoders=self.detected_encoders)
+            self.rtx_hdr_info = rtx
+            self._sync_rtx_status_banner()
+            status_var.set(self.rtx_status_text.get())
+            self.update_encoding_note()
+
+        btns = ttk.Frame(card)
+        btns.pack(fill="x", side="bottom")
+        ttk.Button(btns, text="打开 bin 文件夹", style="Main.TButton", command=open_bin).pack(side="left")
+        ttk.Button(btns, text="立即重新检测", command=recheck).pack(side="left", padx=(8, 0))
+        ttk.Button(btns, text="关闭", command=dlg.destroy).pack(side="right")
+        dlg.bind("<Escape>", lambda _e: dlg.destroy())
+
     def detect_encoders_async(self):
         def probe_worker():
             try:
@@ -809,16 +1298,20 @@ class App:
                     encoders = f_enc.result()
                     dv_tools = f_dv.result()
                     gpu_filter = f_gpu.result()
-                self.queue.put(dict(stage="encoders", encoders=encoders, dv_tools=dv_tools, gpu_filter=gpu_filter))
+                rtx_hdr = detect_rtx_hdr_engine(detected_encoders=encoders)
+                self.queue.put(dict(stage="encoders", encoders=encoders, dv_tools=dv_tools,
+                                    gpu_filter=gpu_filter, rtx_hdr=rtx_hdr))
             except Exception as e:
                 self.queue.put(dict(stage="encoders", error=str(e)))
         threading.Thread(target=probe_worker, daemon=True).start()
 
     def update_multipass_state(self):
         enc_key = ENCODER_LABELS[self.encoder.get()]
+        style_key = STYLE_LABELS[self.hdr_style.get()]
         allowed = (
             not self.running
             and self.input_kind not in ("hdr10", "dv_strip")
+            and not (self.input_kind == "sdr" and style_key == "rtx_hdr")
             and self.quality.get() != "画面无损编码"
             and enc_key in ("auto", "nvenc")
         )
@@ -841,26 +1334,60 @@ class App:
             return
         if self.input_kind == "dv_reencode" and self.dv_tools is not None and not self.dv_tools.get("libplacebo"):
             notes.append("提示：" + (self.dv_tools.get("libplacebo_reason") or "当前环境不支持 libplacebo／Vulkan。"))
+
+        style_key = STYLE_LABELS[self.hdr_style.get()]
+        quality_key = QUALITY_LABELS[self.quality.get()]
+        enc_key = ENCODER_LABELS[self.encoder.get()]
+
         if self.input_kind == "sdr":
-            style_key = STYLE_LABELS[self.hdr_style.get()]
             if style_key == "balanced":
-                notes.append("影院均衡高光：Gamma 2.2 通透暗部（纯黑 0 nit）+ 无凹陷云层雪地高光层次 + 等色度肤色保护，峰值直达 1000 nit。")
+                g_ov, b_ov, p_ov = self._current_curve_overrides()
+                cp = resolve_curve_params("balanced", g_ov, b_ov, p_ov)
+                if cp["customized"]:
+                    notes.append(
+                        f"影院均衡高光（已微调）：Gamma {cp['gamma']:.2f} · 基准 {cp['base_nits']:.0f} nit · 峰值 {cp['peak_int']} nit（零凹陷单调，MaxCLL {cp['peak_int']}）。"
+                    )
+                else:
+                    notes.append("影院均衡高光：Gamma 2.2 通透暗部（纯黑 0 nit）+ 无凹陷云层雪地高光层次 + 等色度肤色保护，峰值直达 1000 nit。")
             elif style_key == "natural":
-                notes.append("柔和暗室保护：BT.1886 (Gamma 2.4) 全黑暗室基准与 450 nits 峰值，适合全黑环境观影与保守高光控制。")
+                g_ov, b_ov, p_ov = self._current_curve_overrides()
+                cp = resolve_curve_params("natural", g_ov, b_ov, p_ov)
+                if cp["customized"]:
+                    notes.append(
+                        f"柔和暗室保护（已微调）：Gamma {cp['gamma']:.2f} · 基准 {cp['base_nits']:.0f} nit · 峰值 {cp['peak_int']} nit（MaxCLL {cp['peak_int']}）。"
+                    )
+                else:
+                    notes.append("柔和暗室保护：BT.1886 (Gamma 2.4) 全黑暗室基准与 450 nits 峰值，适合全黑环境观影与保守高光控制。")
+            elif style_key == "rtx_hdr":
+                if self.rtx_hdr_info is not None and not self.rtx_hdr_info.get("available"):
+                    notes.append("NVIDIA RTX AI HDR 尚未配置：请点击上方“配置指引…”将 RTXVideoProcessor.exe 与 nvngx_truehdr.dll 放入 bin 目录。")
+                else:
+                    notes.append(
+                        f"NVIDIA RTX AI HDR（外置引擎）：调用 RTX Tensor Core 逐帧 AI 推理（峰值 {self.rtx_max_luminance.get()} nit），由外置引擎内置 NVENC 编码后自动封包音轨与 HDR10 元数据。"
+                    )
             else:
                 notes.append("高对比风格：原版对数曲线，暗部更沉、色彩更艳丽，适合动漫与暗景；明亮实拍人脸可能偏亮。")
-        enc_key = ENCODER_LABELS[self.encoder.get()]
-        is_lossless = self.quality.get() == "画面无损编码"
-        if self.detected_encoders is not None and enc_key in HARDWARE_PRIORITY:
+
+        is_lossless = quality_key == "lossless"
+        is_rtx_sdr = self.input_kind == "sdr" and style_key == "rtx_hdr"
+        if not is_rtx_sdr and self.detected_encoders is not None and enc_key in ALL_HARDWARE_ENCODERS:
             info = self.detected_encoders.get(enc_key, {})
             if not info.get("available"):
                 notes.append(f"提示：{info.get('label', enc_key)} 当前不可用（{info.get('reason') or '未检测到兼容硬件'}），请改用“自动”或“CPU 软件编码”。")
             elif is_lossless and not info.get("lossless"):
                 notes.append(f"提示：{info.get('label', enc_key)} 不支持 10-bit HEVC 无损编码，画面无损档请改用“自动”或“CPU 软件编码”。")
-        if is_lossless:
-            notes.append("⚠ 画面无损编码：输出体积常为原片 5～15 倍（1080p 电影可达数十至上百 GB），导出后默认逐帧校验（校验时可点“停止并保留”跳过）；日常收藏建议用“标准画质”或“精细画质”。")
-        elif self.multipass.get() and enc_key in ("auto", "nvenc"):
+        if is_rtx_sdr and is_lossless:
+            notes.append("提示：NVIDIA RTX AI HDR 引擎仅支持有损档位，请改用“快速试转”“标准画质”“精细画质”或“接近原片大小”。")
+        elif is_lossless:
+            notes.append("画面无损会逐帧保留 HDR 处理后的像素（输出体积常为原片 5～15 倍），导出后默认逐帧校验（可点“停止并保留”跳过）；若优先控制体积，请选择“接近原片大小（有损）”。")
+        elif quality_key == "source-size":
+            notes.append("接近原片大小（有损）：按原文件大小和所选音轨自动分配视频码率；试转按片段时长折算，实际体积随画面复杂度略有浮动。")
+        elif not is_rtx_sdr and enc_key == "vulkan":
+            notes.append("Vulkan 全显存零拷贝（实验）：解码 → GPU 着色器 → hevc_vulkan 全程驻留显存，免 PCIe 回读（需显卡驱动支持 Vulkan Video 10-bit 编码）。")
+        elif not is_rtx_sdr and self.multipass.get() and enc_key in ("auto", "nvenc"):
             notes.append("NVENC 双遍分析已启用：码率分配更精细，耗时约增加 30%～80%。")
+        if not is_rtx_sdr and self.background_mode.get():
+            notes.append("后台低占用模式已开启：解码与滤镜限制 ≤4 线程（速度略降，前台更流畅）。")
         self.encoding_note.set("\n".join(notes))
         self.update_multipass_state()
 
@@ -1288,6 +1815,7 @@ class App:
                     output = str(mkv_dest)
                     self.output.set(output)
 
+        g_ov, b_ov, p_ov = self._current_curve_overrides()
         return dict(
             source=source,
             output=output,
@@ -1297,6 +1825,14 @@ class App:
             encoder=encoder,
             audio_effect=audio_effect,
             multipass=bool(self.multipass.get()),
+            background_mode=bool(self.background_mode.get()),
+            curve_gamma=g_ov,
+            curve_base_nits=b_ov,
+            curve_peak_nits=p_ov,
+            rtx_max_luminance=int(self.rtx_max_luminance.get()),
+            rtx_middle_gray=int(self.rtx_middle_gray.get()),
+            rtx_contrast=int(self.rtx_contrast.get()),
+            rtx_saturation=int(self.rtx_saturation.get()),
             audio_streams=sel_audio,
             subtitle_streams=sel_subs,
         )
@@ -1328,11 +1864,23 @@ class App:
             encoder=cfg["encoder"],
             audio_effect=cfg["audio_effect"],
             multipass=cfg["multipass"],
+            background_mode=cfg["background_mode"],
+            curve_gamma=cfg["curve_gamma"],
+            curve_base_nits=cfg["curve_base_nits"],
+            curve_peak_nits=cfg["curve_peak_nits"],
+            rtx_max_luminance=cfg["rtx_max_luminance"],
+            rtx_middle_gray=cfg["rtx_middle_gray"],
+            rtx_contrast=cfg["rtx_contrast"],
+            rtx_saturation=cfg["rtx_saturation"],
             audio_streams=cfg["audio_streams"],
             subtitle_streams=cfg["subtitle_streams"],
             summary=format_queue_task_summary(
                 cfg["output"], cfg["hdr_style"], cfg["quality"], cfg["resolution"],
                 cfg["audio_effect"], cfg["audio_streams"], cfg["subtitle_streams"],
+                curve_gamma=cfg["curve_gamma"],
+                curve_base_nits=cfg["curve_base_nits"],
+                curve_peak_nits=cfg["curve_peak_nits"],
+                rtx_max_luminance=cfg["rtx_max_luminance"],
             ),
         )
         self.task_queue.append(task)
@@ -1357,6 +1905,12 @@ class App:
         encoder = ENCODER_LABELS[self.encoder.get()]
         audio_effect = AUDIO_EFFECT_LABELS[self.audio_effect.get()]
         multipass = bool(self.multipass.get())
+        background_mode = bool(self.background_mode.get())
+        g_ov, b_ov, p_ov = self._current_curve_overrides()
+        rtx_lum = int(self.rtx_max_luminance.get())
+        rtx_gray = int(self.rtx_middle_gray.get())
+        rtx_con = int(self.rtx_contrast.get())
+        rtx_sat = int(self.rtx_saturation.get())
 
         added = 0
         for raw_path in files:
@@ -1375,9 +1929,21 @@ class App:
                 encoder=encoder,
                 audio_effect=audio_effect,
                 multipass=multipass,
+                background_mode=background_mode,
+                curve_gamma=g_ov,
+                curve_base_nits=b_ov,
+                curve_peak_nits=p_ov,
+                rtx_max_luminance=rtx_lum,
+                rtx_middle_gray=rtx_gray,
+                rtx_contrast=rtx_con,
+                rtx_saturation=rtx_sat,
                 audio_streams=None,
                 subtitle_streams=None,
-                summary=format_queue_task_summary(out, hdr_style, quality, resolution, audio_effect, None, None),
+                summary=format_queue_task_summary(
+                    out, hdr_style, quality, resolution, audio_effect, None, None,
+                    curve_gamma=g_ov, curve_base_nits=b_ov, curve_peak_nits=p_ov,
+                    rtx_max_luminance=rtx_lum,
+                ),
             )
             self.task_queue.append(task)
             added += 1
@@ -1543,6 +2109,14 @@ class App:
             encoder=cfg["encoder"],
             hdr_style=cfg["hdr_style"],
             multipass=cfg["multipass"],
+            background_mode=cfg["background_mode"],
+            curve_gamma=cfg["curve_gamma"],
+            curve_base_nits=cfg["curve_base_nits"],
+            curve_peak_nits=cfg["curve_peak_nits"],
+            rtx_max_luminance=cfg["rtx_max_luminance"],
+            rtx_middle_gray=cfg["rtx_middle_gray"],
+            rtx_contrast=cfg["rtx_contrast"],
+            rtx_saturation=cfg["rtx_saturation"],
             audio_streams=cfg["audio_streams"],
             subtitle_streams=cfg["subtitle_streams"],
         )
@@ -1591,6 +2165,14 @@ class App:
                     encoder=task.encoder,
                     hdr_style=task.hdr_style,
                     multipass=task.multipass,
+                    background_mode=task.background_mode,
+                    curve_gamma=task.curve_gamma,
+                    curve_base_nits=task.curve_base_nits,
+                    curve_peak_nits=task.curve_peak_nits,
+                    rtx_max_luminance=task.rtx_max_luminance,
+                    rtx_middle_gray=task.rtx_middle_gray,
+                    rtx_contrast=task.rtx_contrast,
+                    rtx_saturation=task.rtx_saturation,
                     audio_streams=list(task.audio_streams) if task.audio_streams is not None else None,
                     subtitle_streams=list(task.subtitle_streams) if task.subtitle_streams is not None else None,
                 )
@@ -1654,6 +2236,9 @@ class App:
                 self.encoder_combo.configure(state="disabled")
             if self.input_kind != "sdr":
                 self.style_combo.configure(state="disabled")
+            elif STYLE_LABELS[self.hdr_style.get()] == "rtx_hdr":
+                self.resolution_combo.configure(state="disabled")
+                self.encoder_combo.configure(state="disabled")
         self.tracks_button.configure(
             state="normal" if (not busy and bool(self.audio_tracks_meta or self.subtitle_tracks_meta)) else "disabled"
         )
@@ -1827,6 +2412,13 @@ class App:
                         self.set_busy(self.running)
                         self.update_track_summary()
                         self.update_encoding_note()
+                elif stage == "rtx_detect":
+                    if "error" in p:
+                        self.rtx_status_text.set("检测失败：" + p["error"])
+                    else:
+                        self.rtx_hdr_info = p.get("rtx_hdr")
+                        self._sync_rtx_status_banner()
+                        self.update_encoding_note()
                 elif stage == "encoders":
                     if "error" in p:
                         self.encoder_status.set("未能自动检测编码器（转换时将再次检查）：" + p["error"])
@@ -1834,12 +2426,16 @@ class App:
                         self.detected_encoders = p["encoders"]
                         self.dv_tools = p.get("dv_tools")
                         self.gpu_filter_caps = p.get("gpu_filter")
+                        self.rtx_hdr_info = p.get("rtx_hdr")
+                        self._sync_rtx_status_banner()
                         hw_labels = []
                         for key in HARDWARE_PRIORITY:
                             info = self.detected_encoders.get(key, {})
                             if info.get("available"):
                                 suffix = "（含无损）" if info.get("lossless") else "（无损需用 CPU）"
                                 hw_labels.append(info["short_label"] + suffix)
+                        if self.detected_encoders.get("vulkan", {}).get("available"):
+                            hw_labels.append("Vulkan 零拷贝")
                         if hw_labels:
                             enc_part = "显卡加速：" + "、".join(hw_labels)
                         else:
@@ -1847,18 +2443,19 @@ class App:
                         if not hw_labels:
                             gpu_part = "；色彩管线：CPU 浮点滤镜"
                         elif (self.gpu_filter_caps or {}).get("libplacebo_shader"):
-                            gpu_part = "；SDR 显卡有损转换优先使用 GPU 滤镜"
+                            gpu_part = "；色彩管线：Vulkan/libplacebo 全速"
                         else:
-                            gpu_part = "；SDR 显卡有损转换使用低线程 CPU 滤镜"
+                            gpu_part = "；色彩管线：多线程 CPU SIMD"
                         dv_part = ""
                         if self.dv_tools:
                             if self.dv_tools.get("strip_available") and self.dv_tools.get("libplacebo"):
-                                dv_part = "；杜比视界：支持 8.1/7 无损直剥 + 5/8.4 色彩还原"
+                                dv_part = "；杜比视界：8.1/7 直剥 + 5/8.4 还原"
                             elif self.dv_tools.get("strip_available"):
-                                dv_part = "；杜比视界：支持 8.1/7 无损直剥（缺 libplacebo／Vulkan）"
+                                dv_part = "；杜比视界：仅 8.1/7 无损直剥"
                             else:
-                                dv_part = "；杜比视界：当前 FFmpeg 缺少 dovi_rpu／libplacebo"
-                        self.encoder_status.set(enc_part + gpu_part + dv_part + "。")
+                                dv_part = "；杜比视界：缺 dovi_rpu／libplacebo"
+                        rtx_part = "；RTX AI：已就绪" if (self.rtx_hdr_info or {}).get("available") else ""
+                        self.encoder_status.set(enc_part + gpu_part + dv_part + rtx_part + "。")
                         self.update_encoding_note()
                 elif stage == "queue_task_start":
                     self._active_task_id = p["task_id"]
@@ -2017,6 +2614,12 @@ class App:
                             f"总耗时 {format_duration_clock(total_elapsed)}  ·  "
                             if total_elapsed is not None else ""
                         )
+                        size = p["result"].get("size_result")
+                        if size:
+                            elapsed_prefix += (
+                                f"目标 {size['target_bytes'] / 1048576:.1f} MiB · "
+                                f"实际 {size['actual_bytes'] / 1048576:.1f} MiB（{size['ratio']:.0%}）  ·  "
+                            )
                         self.detail.set(elapsed_prefix + self.last_output)
                         if not was_preview and not is_partial:
                             self._maybe_schedule_power_action()
