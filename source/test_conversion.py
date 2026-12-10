@@ -506,7 +506,7 @@ class ConversionTests(unittest.TestCase):
         self.assertIn("format=p010:", cmd_vk[cmd_vk.index("-vf") + 1])
         self.assertEqual(cmd_vk[cmd_vk.index("-bsf:v") + 1], core.VULKAN_HDR10_METADATA_BSF)
         self.assertEqual(cmd_vk[cmd_vk.index("-async_depth") + 1], "4")
-        self.assertEqual(cmd_vk[cmd_vk.index("-qp") + 1], "25")
+        self.assertEqual(cmd_vk[cmd_vk.index("-qp") + 1], "28")
 
         for style, shader in (("balanced", "balanced.hook"), ("natural", "natural.hook"), ("vivid", "vivid.hook")):
             cmd_st, plan_st = core.build_command(core.Options("in.mp4", str(dest), encoder="nvenc", hdr_style=style, gpu_filter="on"),
@@ -514,13 +514,14 @@ class ConversionTests(unittest.TestCase):
             self.assertEqual(plan_st["hdr_style"], style)
             self.assertIn(f"custom_shader_path={shader}", cmd_st[cmd_st.index("-vf") + 1])
 
-        # NVENC uses calibrated CQ (25/23/21) and 4-second GOP; fine defaults to single-pass (p6), multipass enables p7 + qres.
-        for q_tier, expected_cq in (("fast", "25"), ("standard", "23"), ("fine", "21")):
-            cmd_nv_q, _ = core.build_command(
+        # NVENC uses calibrated CQ (28/25/22) and 4-second GOP; fine defaults to single-pass (p6), multipass enables p7 + qres.
+        for q_tier, expected_cq, expected_preset in (("fast", "28", "p2"), ("standard", "25", "p4"), ("fine", "22", "p6")):
+            cmd_nv_q, plan_nv_q = core.build_command(
                 core.Options("in.mp4", str(dest), encoder="nvenc", quality=q_tier),
                 fake_info, dest, detected_encoders=all_hw, gpu_filter_caps=no_gpu_filter,
             )
             self.assertEqual(cmd_nv_q[cmd_nv_q.index("-cq") + 1], expected_cq)
+            self.assertEqual(plan_nv_q["preset"], expected_preset)
             self.assertEqual(cmd_nv_q[cmd_nv_q.index("-g") + 1], "120")
 
         cmd_nv_fine, plan_nv_fine = core.build_command(
@@ -539,8 +540,8 @@ class ConversionTests(unittest.TestCase):
         self.assertEqual(plan_nv_mp["preset"], "p7")
         self.assertEqual(cmd_nv_mp[cmd_nv_mp.index("-multipass") + 1], "qres")
 
-        # QSV fast uses veryfast with NO ExtBRC for max 4K throughput; standard/fine enable ExtBRC when supported.
-        for q_tier, expected_icq, expected_preset in (("fast", "23", "veryfast"), ("standard", "21", "medium"), ("fine", "19", "slow")):
+        # QSV fast uses veryfast/ICQ 26 with NO ExtBRC for max 4K throughput; standard (faster/23) and fine (slow/20) enable ExtBRC when supported.
+        for q_tier, expected_icq, expected_preset in (("fast", "26", "veryfast"), ("standard", "23", "faster"), ("fine", "20", "slow")):
             cmd_qsv_no_ext, plan_qsv_no_ext = core.build_command(
                 core.Options("in.mp4", str(dest), encoder="qsv", quality=q_tier),
                 fake_info, dest, detected_encoders=all_hw, gpu_filter_caps=no_gpu_filter,
@@ -1854,7 +1855,7 @@ class ConversionTests(unittest.TestCase):
         self.assertEqual(cmd_std[cmd_std.index("--thdr-contrast") + 1], "140")
         self.assertEqual(cmd_std[cmd_std.index("--thdr-saturation") + 1], "110")
         self.assertEqual(cmd_std[cmd_std.index("--nvenc-rc") + 1], "constqp")
-        self.assertEqual(cmd_std[cmd_std.index("--nvenc-qp") + 1], "23")
+        self.assertEqual(cmd_std[cmd_std.index("--nvenc-qp") + 1], "25")
 
         cmd_sz = core.build_rtx_hdr_command(
             core.Options("in.mp4", "out.mp4", quality="source-size", hdr_style="rtx_hdr"),
@@ -1893,7 +1894,7 @@ class ConversionTests(unittest.TestCase):
             encoding="utf-8",
         )
 
-        def fake_build_rtx_cmd(_opts, _exe, inp, outp, target_bps=None):
+        def fake_build_rtx_cmd(_opts, _exe, inp, outp, target_bps=None, custom_cq=None):
             return [sys.executable, str(mock_worker), ffmpeg, inp, outp]
 
         out_mkv = self.dir / "rtx_out.mkv"
@@ -1919,6 +1920,151 @@ class ConversionTests(unittest.TestCase):
         self.assertEqual(len([s for s in probed_rtx["streams"] if s["codec_type"] == "audio"]), 1)
         self.assertEqual(len([s for s in probed_rtx["streams"] if s["codec_type"] == "subtitle"]), 1)
         self.assertTrue(out_mkv.with_suffix(".hdr.json").is_file())
+
+    def test_custom_rate_control_cq_and_bitrate_across_encoders_and_real_encode(self):
+        fake_info = {
+            "streams": [
+                {
+                    "index": 0, "codec_type": "video", "codec_name": "h264",
+                    "width": 1920, "height": 1080, "pix_fmt": "yuv420p",
+                    "color_space": "bt709", "color_primaries": "bt709",
+                    "color_transfer": "bt709", "color_range": "tv",
+                    "avg_frame_rate": "25/1", "duration": "10.0",
+                },
+                {"index": 1, "codec_type": "audio", "codec_name": "aac", "channels": 2, "sample_rate": "48000", "duration": "10.0"},
+            ],
+            "format": {"duration": "10.0"},
+        }
+        all_hw = {
+            k: {**core.ENCODER_SPECS[k], "key": k, "available": True, "lossless": (k in ("cpu", "nvenc")), "extbrc": (k == "qsv"), "reason": ""}
+            for k in ("cpu", "nvenc", "qsv", "amf", "vulkan")
+        }
+        no_gpu = dict(libplacebo_shader=False, vulkan_hwdec=False, reason="off")
+        dest = self.dir / "rc_out.mp4"
+
+        # 1. Mutual exclusion and bounds validation.
+        with self.assertRaisesRegex(core.ConversionError, "不能同时指定"):
+            core.build_command(core.Options("in.mp4", str(dest), custom_cq=26, target_bitrate_mbps=7.5),
+                               fake_info, dest, detected_encoders=all_hw, gpu_filter_caps=no_gpu)
+        with self.assertRaisesRegex(core.ConversionError, "14 至 34"):
+            core.build_command(core.Options("in.mp4", str(dest), custom_cq=50),
+                               fake_info, dest, detected_encoders=all_hw, gpu_filter_caps=no_gpu)
+        with self.assertRaisesRegex(core.ConversionError, "Mbps"):
+            core.build_command(core.Options("in.mp4", str(dest), target_bitrate_mbps=0.1),
+                               fake_info, dest, detected_encoders=all_hw, gpu_filter_caps=no_gpu)
+
+        # 2. Custom CQ=27 across all 5 encoders + RTX builder.
+        expected_q_flag = {"cpu": "-crf", "nvenc": "-cq", "qsv": "-global_quality", "amf": "-qp_i", "vulkan": "-qp"}
+        for enc, flag in expected_q_flag.items():
+            cmd, plan = core.build_command(
+                core.Options("in.mp4", str(dest), encoder=enc, quality="standard", custom_cq=27),
+                fake_info, dest, detected_encoders=all_hw, gpu_filter_caps=no_gpu,
+            )
+            self.assertEqual(cmd[cmd.index(flag) + 1], "27", enc)
+            self.assertEqual(plan["custom_cq"], 27)
+            self.assertIsNone(plan["target_bitrate_mbps"])
+        rtx_cq_cmd = core.build_rtx_hdr_command(
+            core.Options("in.mp4", str(dest), quality="standard", hdr_style="rtx_hdr", custom_cq=27),
+            "RTXVideoProcessor.exe", "in.mp4", "raw.mp4", custom_cq=27,
+        )
+        self.assertEqual(rtx_cq_cmd[rtx_cq_cmd.index("--nvenc-qp") + 1], "27")
+
+        # 3. Custom target bitrate 7.5 Mbps on fast tier preserves fast speed preset across all 5 encoders + RTX.
+        expected_fast_preset = {"cpu": "ultrafast", "nvenc": "p2", "qsv": "veryfast", "amf": "speed", "vulkan": "vulkan"}
+        for enc, fast_preset in expected_fast_preset.items():
+            cmd, plan = core.build_command(
+                core.Options("in.mp4", str(dest), encoder=enc, quality="fast", target_bitrate_mbps=7.5),
+                fake_info, dest, detected_encoders=all_hw, gpu_filter_caps=no_gpu,
+            )
+            self.assertEqual(cmd[cmd.index("-b:v") + 1], "7500000", enc)
+            self.assertEqual(cmd[cmd.index("-maxrate:v") + 1], "15000000", enc)
+            self.assertEqual(plan["preset"], fast_preset, enc)
+            self.assertEqual(plan["target_bitrate_mbps"], 7.5)
+            for qflag in ("-crf", "-cq", "-global_quality", "-qp_i", "-qp"):
+                self.assertNotIn(qflag, cmd, (enc, qflag))
+            if enc == "qsv":
+                self.assertNotIn("-extbrc", cmd)
+        rtx_bps_cmd = core.build_rtx_hdr_command(
+            core.Options("in.mp4", str(dest), quality="fast", hdr_style="rtx_hdr", target_bitrate_mbps=7.5),
+            "RTXVideoProcessor.exe", "in.mp4", "raw.mp4", target_bps=7_500_000,
+        )
+        self.assertEqual(rtx_bps_cmd[rtx_bps_cmd.index("--nvenc-preset") + 1], "p2")
+        self.assertEqual(rtx_bps_cmd[rtx_bps_cmd.index("--nvenc-rc") + 1], "vbr")
+        self.assertEqual(rtx_bps_cmd[rtx_bps_cmd.index("--nvenc-bitrate") + 1], "7.50")
+
+        # 4. Real FFmpeg conversion with custom_cq=28 and target_bitrate_mbps=2.5.
+        source = self.make_source(width=256, height=144, name="码控测试.mkv")
+        out_cq = self.dir / "码控_CQ28.mp4"
+        res_cq = core.convert(core.Options(str(source), str(out_cq), quality="fast", encoder="auto", custom_cq=28))
+        self.assertTrue(all(res_cq["validation"]["checks"].values()))
+        self.assertEqual(res_cq["plan"]["custom_cq"], 28)
+
+        out_bps = self.dir / "码控_2.5M.mp4"
+        res_bps = core.convert(core.Options(str(source), str(out_bps), quality="fast", encoder="auto", target_bitrate_mbps=2.5))
+        self.assertTrue(all(res_bps["validation"]["checks"].values()))
+        self.assertEqual(res_bps["plan"]["target_bitrate_mbps"], 2.5)
+
+    def test_drag_drop_natural_episode_sorting_folder_scan_and_gui_rate_control(self):
+        import app as gui_app
+        import tkinter as tk
+
+        # 1. Natural episode sorting + folder scanning + non-video filtering + deduplication.
+        drama_dir = self.dir / "电视剧60集"
+        sub_dir = drama_dir / "Season 2"
+        sub_dir.mkdir(parents=True)
+        for ep in (10, 2, 1, 12, 3):
+            (drama_dir / f"第{ep}集.mkv").write_bytes(b"v")
+        (drama_dir / "notes.txt").write_text("ignore", encoding="utf-8")
+        (drama_dir / "第1集.srt").write_text("1\n00:00:00,000 --> 00:00:01,000\nhi\n", encoding="utf-8")
+        (sub_dir / "S02E10.mp4").write_bytes(b"v")
+        (sub_dir / "S02E2.mp4").write_bytes(b"v")
+
+        found = core.collect_dropped_video_files([drama_dir, drama_dir / "第2集.mkv"])
+        rel_names = [p.name for p in found]
+        self.assertEqual(rel_names, ["第1集.mkv", "第2集.mkv", "第3集.mkv", "第10集.mkv", "第12集.mkv", "S02E2.mp4", "S02E10.mp4"])
+
+        # 2. GUI drop routing (folder -> queue, single file on top -> input, single file on queue -> queue) + rate control UI.
+        root = tk.Tk()
+        self.addCleanup(root.destroy)
+        root.attributes("-alpha", 0)
+        with patch.object(gui_app.App, "detect_encoders_async"), patch.object(gui_app.App, "set_input") as mock_set_input:
+            app = gui_app.App(root)
+            root.update_idletasks()
+
+            # Drop folder -> all 7 videos added to queue in natural episode order!
+            app.rate_control_mode.set("自定义码率 (Mbps)")
+            app._on_rate_control_mode_changed()
+            app._set_bitrate_preset("7.5")
+            app.handle_dropped_paths([str(drama_dir)])
+            self.assertEqual([Path(t.source).name for t in app.task_queue], rel_names)
+            self.assertTrue(all(t.target_bitrate_mbps == 7.5 for t in app.task_queue))
+            self.assertIn("标准(7.5M)", app.task_queue[0].summary)
+
+            # Drop single file onto upper input area -> loads as current input.
+            single = drama_dir / "第1集.mkv"
+            app.handle_dropped_paths([str(single)], drop_y=40)
+            mock_set_input.assert_called_once_with(str(single))
+
+            # Drop single file onto queue panel -> appends to queue.
+            queue_y = max(400, app.queue_panel.winfo_rooty() - root.winfo_rooty() + 20)
+            app.handle_dropped_paths([str(single)], drop_y=queue_y)
+            self.assertEqual(len(app.task_queue), 8)
+            self.assertTrue(app.task_queue[-1].output.endswith("第1集_HDR_2.mkv"))
+
+            # Switching to lossless/source-size disables rate-control combo; switching back re-enables.
+            app.quality.set("接近原片大小（有损）")
+            app._on_quality_selected()
+            self.assertEqual(str(app.rate_mode_combo.cget("state")), "disabled")
+            self.assertEqual(app._current_rate_control_overrides(), (None, None))
+
+            app.quality.set("极速轻量（小体积）")
+            app._on_quality_selected()
+            self.assertEqual(str(app.rate_mode_combo.cget("state")), "readonly")
+            app.rate_control_mode.set("自定义质量 (CQ/CRF)")
+            app._on_rate_control_mode_changed()
+            app._on_custom_cq_slider(27)
+            self.assertEqual(app._current_rate_control_overrides(), (27, None))
+            self.assertIn("CQ/ICQ/CQP/CRF = 27", app.encoding_note.get())
 
 
 if __name__ == "__main__":

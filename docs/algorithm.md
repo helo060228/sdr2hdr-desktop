@@ -81,19 +81,21 @@ SDR 转 HDR10 提供三种独立管线（显卡有损编码默认经 Vulkan + `l
 
 ### CPU 软件编码（`libx265`）
 
-- 快速：`ultrafast`，CRF 21。
-- 标准：`fast`，CRF 19。
+- 极速轻量：`ultrafast`，CRF 24。
+- 标准：`fast`，CRF 21。
 - 精细：`medium`，CRF 18。
+- 可选覆盖：`--cq`（14–34）覆盖 CRF；`--bitrate`（Mbps）覆盖为 ABR 目标码率（保留当前档位预设）。
 - 接近原片大小（有损）：`medium`，ABR 目标码率（`-b:v / -maxrate:v / -bufsize:v`），按原文件大小、所选轨道体积估算与 1% 封装余量动态计算。
 - 画面无损：`lossless=1`（`fast` 预设），不传 CRF 参数。
 - 关键帧间隔统一为 `4 秒`（`-g round(fps * 4)`），HDR10 颜色标记与静态元数据通过 `-x265-params` 写入码流。
 
 ### 显卡硬件编码（10-bit Main 10 / `p010le` / Vulkan `p010`）
 
-- **NVIDIA NVENC（`hevc_nvenc`）**：快速 `p2 / VBR CQ 25`；标准 `p5 / VBR CQ 23`；精细默认单遍 `p6 / VBR CQ 21 / spatial-aq`（启用 `--multipass` 时切换 `p7 / multipass qres`）；接近原片大小 `p6 / VBR 目标码率`；画面无损 `-preset p4 -tune lossless`（若本地显卡自检通过）。
-- **Intel QSV（`hevc_qsv`）**：快速 `veryfast / ICQ 23`（不启用 `ExtBRC/MBBRC`，最大化 4K 编码吞吐）；标准 `medium / ICQ 21`、精细 `slow / ICQ 19`、接近原片大小 `slow / VBR 目标码率` 在运行时自检通过时自动启用 `-extbrc 1`（标准/精细同时开启 `-mbbrc 1 -adaptive_i 1 -adaptive_b 1`；不支持无损档，旧驱动自动回退纯 ICQ）。
-- **AMD AMF（`hevc_amf`）**：启用 `-bitdepth 10`，快速 `speed / CQP 25`；标准 `balanced / CQP 23`；精细 `quality / CQP 21`；接近原片大小 `quality / vbr_peak`（不支持无损档）。
-- **Vulkan 全显存零拷贝（`hevc_vulkan`，实验）**：`-profile:v main10 -async_depth 4`，快速 / 标准 / 精细分别使用 `QP 25 / 23 / 21`，接近原片大小使用 `-rc_mode vbr`；全程保持 `AV_PIX_FMT_VULKAN (p010)` 显存直连，并通过 `-bsf:v hevc_metadata=colour_primaries=9:transfer_characteristics=16:matrix_coefficients=9:video_full_range_flag=0` 写入完整 HDR10 VUI 信号标记（不支持无损档，保持手动选用）。
+- **NVIDIA NVENC（`hevc_nvenc`）**：极速轻量 `p2 / VBR CQ 28`；标准 `p4 / VBR CQ 25`；精细默认单遍 `p6 / VBR CQ 22 / spatial-aq`（启用 `--multipass` 时切换 `p7 / multipass qres`）；接近原片大小 `p6 / VBR 目标码率`；画面无损 `-preset p4 -tune lossless`（若本地显卡自检通过）。
+- **Intel QSV（`hevc_qsv`）**：极速轻量 `veryfast / ICQ 26`（不启用 `ExtBRC/MBBRC`，最大化 4K 编码吞吐）；标准 `faster / ICQ 23`、精细 `slow / ICQ 20`、接近原片大小 `slow / VBR 目标码率` 在运行时自检通过时自动启用 `-extbrc 1`（标准/精细同时开启 `-mbbrc 1 -adaptive_i 1 -adaptive_b 1`；不支持无损档，旧驱动自动回退纯 ICQ）。
+- **AMD AMF（`hevc_amf`）**：启用 `-bitdepth 10`，极速轻量 `speed / CQP 28`；标准 `balanced / CQP 25`；精细 `quality / CQP 22`；接近原片大小 `quality / vbr_peak`（不支持无损档）。
+- **Vulkan 全显存零拷贝（`hevc_vulkan`，实验）**：`-profile:v main10 -async_depth 4`，极速轻量 / 标准 / 精细分别使用 `QP 28 / 25 / 22`，接近原片大小或自定义码率使用 `-rc_mode vbr`；全程保持 `AV_PIX_FMT_VULKAN (p010)` 显存直连，并通过 `-bsf:v hevc_metadata=colour_primaries=9:transfer_characteristics=16:matrix_coefficients=9:video_full_range_flag=0` 写入完整 HDR10 VUI 信号标记（不支持无损档，保持手动选用）。
+- 上述硬件编码器在有损三档均支持通过 `--cq`（14–34）覆盖 CQ/ICQ/CQP/QP 或通过 `--bitrate`（Mbps）覆盖为目标 VBR 码率（保留当前档位的速度预设）。
 
 ### 滤镜衔接、GPU 色彩加速与元数据传播
 

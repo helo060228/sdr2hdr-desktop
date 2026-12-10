@@ -22,8 +22,8 @@
 - 提供 **快速试转**、**标准画质**、**精细画质**、**接近原片大小（有损）** 与 **画面无损编码** 五种编码方式；「接近原片大小」自动按原文件大小和所选音轨／字幕估算视频码率并在完成后汇报目标与实际体积占比。
 - 无损档自动比较编码前后每一帧的像素摘要，全部一致才保存最终文件；MKV 片段试转按视频轨真实时间戳精确校验并裁剪跨边界的直拷音轨与字幕。
 - **同封装默认导出（MKV→MKV / MP4→MP4）、音轨勾选与内嵌字幕保留**：导入 `.mkv` 默认导 `.mkv`、导入 `.mp4` 默认导 `.mp4`；支持像 DVDFab 一样逐条勾选保留／丢弃音轨与内嵌字幕（完整保留语言和标题标签）。选“原声（保留）”时，MKV 可无损直拷 `TrueHD / DTS-HD / EAC3 Atmos / PCM` 与 `SRT / ASS / 蓝光 PGS` 字幕，MP4 可直拷 `AAC / AC3 / EAC3 / DTS / FLAC / ALAC / Opus` 多声道并转封装文本字幕，遇到 MP4 不兼容轨道时会在转换前弹窗提醒一键改存 MKV。仍可选双声道虚拟环绕，或只给已有 HDR10 视频加音效。
-- **批量任务列表 + 暂停／继续 + 自定义试转片段 + 完成后自动关机／待机**：
-  - **任务列表**：选好参数后既可直接点击 **导出完整 HDR** 立刻转换，也可点击 **加入任务列表**（或 **批量添加视频…**），无论 1 项还是多项任务均可点击 **开始队列** 依次顺序执行，支持上移／下移／移除／清理已完成；
+- **批量任务列表（支持原生拖放多文件／文件夹）+ 暂停／继续 + 自定义试转片段 + 完成后自动关机／待机**：
+  - **任务列表 & 原生拖放**：选好参数后既可直接点击 **导出完整 HDR** 立刻转换，也可直接将 **多个视频文件（如 60 集电视剧）或整个剧集文件夹** 拖进窗口，软件自动按 **集数自然排序**（`第1集, 第2集, ..., 第10集`）、过滤非视频文件并防重名加入队列（也可点击 **加入任务列表** 或 **批量添加视频…**），随后点 **开始队列** 依次顺序执行，支持上移／下移／移除／清理已完成；
   - **暂停 / 继续**：编码中可随时点击 **暂停** 挂起进程（冻结用时与 ETA），点击 **继续** 原地恢复编码；
   - **自定义试转片段**：点击 **自定义试转…** 拖动时间轴或输入起点／时长（默认定位视频正中 30 秒，提供 0%/25%/50%/75% 快捷定位与 10/15/30/60 秒常用时长）；
   - **完成后动作**：支持勾选 **完成后自动关机** 或 **完成后进入待机（睡眠）**，全片或队列顺利完成后弹出 **60 秒安全倒计时确认框**（可随时取消），长时间挂机无需值守；
@@ -56,9 +56,10 @@ SDR 转 HDR10 提供三种独立处理风格：
 
 程序默认自动选择已通过自检的显卡硬件编码器（自动优先级：`NVIDIA NVENC` > `Intel QSV` > `AMD AMF` > `CPU x265`；也可手动切换实验性的 **Vulkan 全显存零拷贝 `hevc_vulkan`**），统一采用 4 秒关键帧间隔（`-g fps×4`）兼顾压缩率与拖动／平台兼容，各档码率已针对 10-bit HDR10 完成均衡校准：
 
-- **快速试转**：CPU `x265 ultrafast / CRF 21`；NVENC `p2 / VBR CQ 25`；QSV `veryfast / ICQ 23`（不启用 `ExtBRC/MBBRC`，最大化 4K 编码吞吐）；AMF `speed / CQP 25`；Vulkan `QP 25`。
-- **标准画质**：CPU `x265 fast / CRF 19`；NVENC `p5 / VBR CQ 23`；QSV `medium / ICQ 21`（支持时自动开启 `extbrc/mbbrc`）；AMF `balanced / CQP 23`；Vulkan `QP 23`。
-- **精细画质**：CPU `x265 medium / CRF 18`；NVENC 默认高速单遍 `p6 / VBR CQ 21 / spatial-aq`（勾选“NVENC 双遍分析”或传 `--multipass` 时启用 `p7 + multipass qres`）；QSV `slow / ICQ 19`（支持时自动开启 `extbrc/mbbrc`）；AMF `quality / CQP 21`；Vulkan `QP 21`。
+- **极速轻量（小体积）**：CPU `x265 ultrafast / CRF 24`；NVENC `p2 / VBR CQ 28`；QSV `veryfast / ICQ 26`（不启用 `ExtBRC/MBBRC`，最大化 4K 编码吞吐）；AMF `speed / CQP 28`；Vulkan `QP 28`（4K25 常见片源码率约 `7～8 Mbps`，适合 60 集剧集批量快转）。
+- **标准画质**：CPU `x265 fast / CRF 21`；NVENC `p4 / VBR CQ 25`；QSV `faster / ICQ 23`（支持时自动开启 `extbrc/mbbrc`）；AMF `balanced / CQP 25`；Vulkan `QP 25`（兼顾速度与 ~`10～11 Mbps` 扎实画质）。
+- **精细画质**：CPU `x265 medium / CRF 18`；NVENC 默认高速单遍 `p6 / VBR CQ 22 / spatial-aq`（勾选“NVENC 双遍分析”或传 `--multipass` 时启用 `p7 + multipass qres`）；QSV `slow / ICQ 20`（支持时自动开启 `extbrc/mbbrc`）；AMF `quality / CQP 22`；Vulkan `QP 22`。
+- **可选码控微调（展开「▸ 曲线微调 / 高级」面板）**：上述三档均支持按需切换 **自定义质量值（CQ / ICQ / CQP / CRF：`14–34`）** 或 **自定义目标码率（Mbps，内置 `6M / 7.5M / 10M / 15M` 快捷预设）**，命令行对应 `--cq` 与 `--bitrate`。
 - **接近原片大小（有损）**：依据原片体积、试转时长占比与保留音轨／字幕大小自动分配视频目标码率（VBR/ABR），支持 CPU 与全部显卡硬编（含 Vulkan 与 RTX AI HDR），完成后在界面和 `.hdr.json` 中汇报目标与实际体积占比。
 - **画面无损编码**：CPU 使用 `x265 lossless=1`；经自检支持的 NVIDIA NVENC 使用 `-tune lossless`；QSV、AMF 与 Vulkan 不支持 10-bit HEVC 无损，在“自动”模式下会自动切换为 CPU (`x265`)。无损档默认在导出后自动逐帧核对像素摘要（体积通常为原片 5～15 倍，校验阶段可点击“停止并保留”跳过校验并保留完整文件）。
 
@@ -87,6 +88,8 @@ python source/hdr_core.py --list-rtx-hdr
 python source/hdr_core.py "input.mp4" "output_HDR.mp4" --style balanced --encoder auto --quality standard
 python source/hdr_core.py "input.mp4" "output_HDR_1200.mp4" --style balanced --gamma 2.15 --base-nits 250 --peak-nits 1200
 python source/hdr_core.py "input.mp4" "output_HDR_sized.mkv" --quality source-size --encoder auto
+python source/hdr_core.py "input.mp4" "output_HDR_7p5m.mkv" --quality fast --bitrate 7.5 --encoder auto
+python source/hdr_core.py "input.mp4" "output_HDR_cq27.mp4" --quality standard --cq 27 --encoder auto
 python source/hdr_core.py "input.mp4" "output_HDR_vulkan.mp4" --encoder vulkan --quality fast
 python source/hdr_core.py "input.mp4" "output_HDR_rtx.mkv" --style rtx_hdr --rtx-max-luminance 1000 --quality standard
 python source/hdr_core.py "input.mp4" "output_HDR_bg.mp4" --background --quality standard

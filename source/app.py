@@ -1,5 +1,7 @@
 """Small local desktop front end. All video processing stays on the computer."""
 import concurrent.futures
+import ctypes
+from ctypes import wintypes
 import dataclasses
 import math
 import os
@@ -17,6 +19,10 @@ from hdr_core import (
     BALANCED_BASE_NITS,
     BALANCED_GAMMA,
     BALANCED_PEAK_NITS,
+    CUSTOM_BITRATE_MAX_MBPS,
+    CUSTOM_BITRATE_MIN_MBPS,
+    CUSTOM_CQ_MAX,
+    CUSTOM_CQ_MIN,
     Cancelled,
     ConversionError,
     HARDWARE_PRIORITY,
@@ -27,6 +33,7 @@ from hdr_core import (
     VERSION,
     check_container_compatibility,
     clear_rtx_hdr_cache,
+    collect_dropped_video_files,
     convert,
     default_preview_window,
     detect_dv_tools,
@@ -66,11 +73,17 @@ POWER_LABELS = {
 }
 
 QUALITY_LABELS = {
-    "快速试转": "fast",
+    "极速轻量（小体积）": "fast",
     "标准画质": "standard",
     "精细画质": "fine",
     "接近原片大小（有损）": "source-size",
     "画面无损编码": "lossless",
+}
+
+RATE_CONTROL_LABELS = {
+    "跟随档位预设": "preset",
+    "自定义质量 (CQ/CRF)": "cq",
+    "自定义码率 (Mbps)": "bitrate",
 }
 
 RESOLUTION_LABELS = {
@@ -92,7 +105,7 @@ STYLE_SHORT = {
 }
 
 QUALITY_SHORT = {
-    "fast": "快速",
+    "fast": "极速轻量",
     "standard": "标准",
     "fine": "精细",
     "source-size": "近原片大小",
@@ -130,6 +143,8 @@ class QueueTask:
     audio_effect: str = "original"
     multipass: bool = False
     background_mode: bool = False
+    custom_cq: int | None = None
+    target_bitrate_mbps: float | None = None
     curve_gamma: float | None = None
     curve_base_nits: float | None = None
     curve_peak_nits: float | None = None
@@ -152,7 +167,9 @@ def format_queue_task_summary(output: str, hdr_style: str, quality: str, resolut
                               curve_gamma: float | None = None,
                               curve_base_nits: float | None = None,
                               curve_peak_nits: float | None = None,
-                              rtx_max_luminance: int = 1000) -> str:
+                              rtx_max_luminance: int = 1000,
+                              custom_cq: int | None = None,
+                              target_bitrate_mbps: float | None = None) -> str:
     """Build a compact human-readable parameter summary for a queued task row."""
     ext = Path(output).suffix.lstrip(".").upper() or "MP4"
     res_tag = {"original": "原尺寸", "1440": "2K", "2160": "4K"}.get(resolution, resolution)
@@ -164,7 +181,13 @@ def format_queue_task_summary(output: str, hdr_style: str, quality: str, resolut
         style_tag = f"{prefix}{cp['peak_int']}nit(G{cp['gamma']:.2f})" if cp["customized"] else STYLE_SHORT[hdr_style]
     else:
         style_tag = STYLE_SHORT.get(hdr_style, hdr_style)
-    parts = [ext, res_tag, style_tag, QUALITY_SHORT.get(quality, quality)]
+    q_tag = QUALITY_SHORT.get(quality, quality)
+    if quality in ("fast", "standard", "fine"):
+        if target_bitrate_mbps is not None:
+            q_tag = f"{q_tag}({target_bitrate_mbps:g}M)"
+        elif custom_cq is not None:
+            q_tag = f"{q_tag}(CQ{int(custom_cq)})"
+    parts = [ext, res_tag, style_tag, q_tag]
     if audio_effect == "surround":
         parts.append("环绕音效")
     elif audio_streams is not None:
@@ -342,6 +365,13 @@ class App:
         self.power_action = tk.StringVar(value="无动作")
         self.multipass = tk.BooleanVar(value=False)
         self.background_mode = tk.BooleanVar(value=False)
+        self.rate_control_mode = tk.StringVar(value="跟随档位预设")
+        self.custom_cq_var = tk.IntVar(value=25)
+        self.custom_cq_text = tk.StringVar(value="25（越大越小）")
+        self.target_bitrate_var = tk.StringVar(value="7.5")
+        self._drop_hwnd = None
+        self._drop_old_wndproc = None
+        self._drop_wndproc_cb = None
 
         self.curve_gamma = tk.DoubleVar(value=BALANCED_GAMMA)
         self.curve_base_nits = tk.DoubleVar(value=BALANCED_BASE_NITS)
@@ -676,6 +706,50 @@ class App:
             0, 200, self._on_rtx_sat_slider
         )
 
+        # Shared rate-control fine-tuning row inside advanced panel (custom CQ/CRF or target Mbps)
+        self.rate_control_div = tk.Frame(self.advanced_card, bg=DIVIDER_BG, height=1)
+        self.rate_control_row = ttk.Frame(self.advanced_card, style="Panel.TFrame")
+        ttk.Label(self.rate_control_row, text="码控微调", style="PanelBold.TLabel").pack(side="left", padx=(0, 8))
+        self.rate_mode_combo = ttk.Combobox(
+            self.rate_control_row,
+            textvariable=self.rate_control_mode,
+            values=list(RATE_CONTROL_LABELS.keys()),
+            state="readonly",
+            width=17,
+        )
+        self.rate_mode_combo.pack(side="left", padx=(0, 10))
+        self.rate_mode_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_rate_control_mode_changed())
+        self._font_inputs.append(self.rate_mode_combo)
+
+        self.rate_preset_hint = ttk.Label(
+            self.rate_control_row,
+            text="按所选转换方式默认质量编码（可切换自定义 CQ/CRF 或直接指定目标 Mbps）",
+            style="PanelSub.TLabel",
+        )
+        self.rate_cq_frame = ttk.Frame(self.rate_control_row, style="Panel.TFrame")
+        self.custom_cq_scale = ttk.Scale(
+            self.rate_cq_frame, from_=CUSTOM_CQ_MIN, to=CUSTOM_CQ_MAX,
+            variable=self.custom_cq_var, orient="horizontal",
+            style="Panel.Horizontal.TScale", command=self._on_custom_cq_slider,
+        )
+        self.custom_cq_scale.pack(side="left", fill="x", expand=True, padx=(0, 10))
+        ttk.Label(self.rate_cq_frame, textvariable=self.custom_cq_text, style="PanelBold.TLabel").pack(side="right")
+
+        self.rate_bitrate_frame = ttk.Frame(self.rate_control_row, style="Panel.TFrame")
+        self.target_bitrate_entry = ttk.Entry(self.rate_bitrate_frame, textvariable=self.target_bitrate_var, width=7)
+        self.target_bitrate_entry.pack(side="left")
+        self._font_inputs.append(self.target_bitrate_entry)
+        ttk.Label(self.rate_bitrate_frame, text="Mbps", style="PanelBold.TLabel").pack(side="left", padx=(5, 10))
+        self.bitrate_pill_buttons = []
+        for mbps_val in ("6", "7.5", "10", "15"):
+            btn = ttk.Button(
+                self.rate_bitrate_frame, text=f"{mbps_val}M", style="Small.TButton", width=-1,
+                command=lambda v=mbps_val: self._set_bitrate_preset(v),
+            )
+            btn.pack(side="left", padx=(0, 5))
+            self.bitrate_pill_buttons.append(btn)
+        self.target_bitrate_var.trace_add("write", lambda *_a: self._on_bitrate_var_changed())
+
         # Shared bottom row inside advanced panel: Background low-CPU throttling checkbox (hidden in RTX external-engine mode)
         self.adv_footer = ttk.Frame(self.advanced_card, style="Panel.TFrame")
         self.adv_footer.pack(fill="x", pady=(5, 0))
@@ -692,6 +766,8 @@ class App:
             self.reset_curve_btn, self.gamma_scale, self.base_scale, self.peak_scale,
             self.rtx_reset_btn, self.rtx_redetect_btn, self.rtx_lum_scale,
             self.rtx_gray_scale, self.rtx_contrast_scale, self.rtx_sat_scale,
+            self.rate_mode_combo, self.custom_cq_scale, self.target_bitrate_entry,
+            *self.bitrate_pill_buttons,
             self.bg_mode_check,
         ]
         self.controls += self.advanced_controls
@@ -702,10 +778,11 @@ class App:
         enc_note_lbl = ttk.Label(box, textvariable=self.encoding_note, style="Sub.TLabel")
         enc_note_lbl.pack(anchor="w", pady=(0, 2))
         c_style.bind("<<ComboboxSelected>>", lambda e: self._on_style_selected())
-        c2.bind("<<ComboboxSelected>>", lambda e: self.update_encoding_note())
+        c2.bind("<<ComboboxSelected>>", lambda e: self._on_quality_selected())
         c3.bind("<<ComboboxSelected>>", lambda e: self.update_encoding_note())
         c4.bind("<<ComboboxSelected>>", lambda e: self.update_track_summary())
         self._refresh_curve_summary()
+        self._sync_rate_control_ui()
         self._sync_advanced_subpanel()
 
         div_mid = tk.Frame(box, bg=DIVIDER_BG, height=1)
@@ -831,9 +908,135 @@ class App:
         box.bind("<Configure>", self._schedule_sync_layout)
         viewport.bind("<Configure>", self._schedule_sync_layout)
         self.sync_layout()
+        self._install_win32_drop_target()
 
-        if len(sys.argv) > 1 and Path(sys.argv[1]).is_file():
-            root.after(200, lambda: self.set_input(sys.argv[1]))
+        cli_paths = [p for p in sys.argv[1:] if Path(p).exists()]
+        if cli_paths:
+            root.after(200, lambda ps=cli_paths: self.handle_dropped_paths(ps))
+
+    def _install_win32_drop_target(self):
+        """Enable native Windows Explorer drag-and-drop (WM_DROPFILES) using pure ctypes."""
+        if os.name != "nt":
+            return
+        try:
+            user32 = ctypes.windll.user32
+            shell32 = ctypes.windll.shell32
+            self.root.update_idletasks()
+            hwnd = user32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
+            if not hwnd:
+                return
+            GWLP_WNDPROC = -4
+            WM_DROPFILES = 0x0233
+            WM_COPYDATA = 0x004A
+            WM_COPYGLOBALDATA = 0x0049
+            MSGFLT_ALLOW = 1
+
+            is_64 = ctypes.sizeof(ctypes.c_void_p) == 8
+            LONG_PTR = ctypes.c_longlong if is_64 else ctypes.c_long
+            WNDPROC = ctypes.WINFUNCTYPE(LONG_PTR, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+
+            set_wnd_proc = user32.SetWindowLongPtrW if is_64 else user32.SetWindowLongW
+            set_wnd_proc.argtypes = [wintypes.HWND, ctypes.c_int, LONG_PTR]
+            set_wnd_proc.restype = LONG_PTR
+            user32.CallWindowProcW.argtypes = [LONG_PTR, wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+            user32.CallWindowProcW.restype = LONG_PTR
+            shell32.DragAcceptFiles.argtypes = [wintypes.HWND, wintypes.BOOL]
+            shell32.DragQueryFileW.argtypes = [wintypes.HANDLE, wintypes.UINT, wintypes.LPWSTR, wintypes.UINT]
+            shell32.DragQueryFileW.restype = wintypes.UINT
+            shell32.DragQueryPoint.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.POINT)]
+            shell32.DragQueryPoint.restype = wintypes.BOOL
+            shell32.DragFinish.argtypes = [wintypes.HANDLE]
+
+            try:
+                user32.ChangeWindowMessageFilterEx.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.DWORD, ctypes.c_void_p]
+                for msg_id in (WM_DROPFILES, WM_COPYDATA, WM_COPYGLOBALDATA):
+                    user32.ChangeWindowMessageFilterEx(hwnd, msg_id, MSGFLT_ALLOW, None)
+            except (AttributeError, OSError):
+                pass
+
+            shell32.DragAcceptFiles(hwnd, True)
+
+            def _wndproc(h, msg, wparam, lparam):
+                if msg == WM_DROPFILES:
+                    hdrop = wintypes.HANDLE(wparam)
+                    paths = []
+                    pt = wintypes.POINT(0, 0)
+                    try:
+                        shell32.DragQueryPoint(hdrop, ctypes.byref(pt))
+                        count = shell32.DragQueryFileW(hdrop, 0xFFFFFFFF, None, 0)
+                        for i in range(count):
+                            length = shell32.DragQueryFileW(hdrop, i, None, 0)
+                            if length > 0:
+                                buf = ctypes.create_unicode_buffer(length + 1)
+                                shell32.DragQueryFileW(hdrop, i, buf, length + 1)
+                                if buf.value:
+                                    paths.append(buf.value)
+                    finally:
+                        shell32.DragFinish(hdrop)
+                    if paths:
+                        self.root.after(0, lambda ps=paths, y=pt.y: self.handle_dropped_paths(ps, drop_y=y))
+                    return 0
+                old_proc = self._drop_old_wndproc
+                if old_proc:
+                    return user32.CallWindowProcW(old_proc, h, msg, wparam, lparam)
+                return 0
+
+            cb = WNDPROC(_wndproc)
+            old_proc = set_wnd_proc(hwnd, GWLP_WNDPROC, ctypes.cast(cb, ctypes.c_void_p).value)
+            if old_proc:
+                self._drop_hwnd = hwnd
+                self._drop_wndproc_cb = cb
+                self._drop_old_wndproc = old_proc
+                self.root.bind("<Destroy>", self._on_root_destroy, add="+")
+        except Exception:
+            self._drop_hwnd = None
+
+    def _uninstall_win32_drop_target(self):
+        if os.name != "nt" or not self._drop_hwnd or not self._drop_old_wndproc:
+            return
+        try:
+            user32 = ctypes.windll.user32
+            is_64 = ctypes.sizeof(ctypes.c_void_p) == 8
+            LONG_PTR = ctypes.c_longlong if is_64 else ctypes.c_long
+            set_wnd_proc = user32.SetWindowLongPtrW if is_64 else user32.SetWindowLongW
+            set_wnd_proc.argtypes = [wintypes.HWND, ctypes.c_int, LONG_PTR]
+            set_wnd_proc.restype = LONG_PTR
+            set_wnd_proc(self._drop_hwnd, -4, self._drop_old_wndproc)
+        except Exception:
+            pass
+        finally:
+            self._drop_hwnd = None
+            self._drop_old_wndproc = None
+            self._drop_wndproc_cb = None
+
+    def _on_root_destroy(self, event):
+        if event.widget is self.root:
+            self._uninstall_win32_drop_target()
+
+    def handle_dropped_paths(self, raw_paths: list[str], drop_y: int | None = None):
+        if not raw_paths:
+            return
+        if self.running:
+            messagebox.showinfo("正在转换", "当前任务正在执行，完成后或停止后再拖入新视频。")
+            return
+        videos = collect_dropped_video_files(raw_paths)
+        if not videos:
+            messagebox.showinfo("未识别到视频文件", "拖入的内容中未找到支持的视频文件（支持 MP4 / MKV / MOV / AVI / TS / WebM 等）。")
+            return
+        single_file_drop = len(raw_paths) == 1 and Path(raw_paths[0]).is_file() and len(videos) == 1
+        dropped_on_queue = False
+        if drop_y is not None and hasattr(self, "queue_panel"):
+            try:
+                queue_top = self.queue_panel.winfo_rooty() - self.root.winfo_rooty()
+                dropped_on_queue = drop_y >= max(0, queue_top - 12)
+            except tk.TclError:
+                dropped_on_queue = False
+        if single_file_drop and not dropped_on_queue:
+            self.set_input(str(videos[0]))
+            return
+        added = self._append_files_to_queue(videos)
+        if added:
+            self.status.set(f"已拖入 {added} 个视频到任务列表（已按集数自然排序，共 {len(self._pending_tasks())} 项等待执行）。")
 
     def _on_input_var_changed(self, *_args):
         cur = self.input.get().strip().strip('"')
@@ -1013,10 +1216,91 @@ class App:
             None if abs(p - def_p) < 1e-6 else p,
         )
 
+    def _current_rate_control_overrides(self, strict: bool = False) -> tuple[int | None, float | None]:
+        quality_key = QUALITY_LABELS[self.quality.get()]
+        if quality_key not in ("fast", "standard", "fine"):
+            return (None, None)
+        mode = RATE_CONTROL_LABELS.get(self.rate_control_mode.get(), "preset")
+        if mode == "cq":
+            return (int(round(float(self.custom_cq_var.get()))), None)
+        if mode == "bitrate":
+            raw = self.target_bitrate_var.get().strip()
+            try:
+                mbps = float(raw)
+            except ValueError:
+                if strict:
+                    raise ConversionError(f"目标码率必须是有效数字（{CUSTOM_BITRATE_MIN_MBPS:g}–{CUSTOM_BITRATE_MAX_MBPS:g} Mbps）。") from None
+                return (None, None)
+            if not math.isfinite(mbps) or not (CUSTOM_BITRATE_MIN_MBPS <= mbps <= CUSTOM_BITRATE_MAX_MBPS):
+                if strict:
+                    raise ConversionError(f"目标码率需在 {CUSTOM_BITRATE_MIN_MBPS:g} 至 {CUSTOM_BITRATE_MAX_MBPS:g} Mbps 之间。")
+                return (None, None)
+            return (None, round(mbps, 2))
+        return (None, None)
+
+    def _sync_rate_control_ui(self):
+        for w in (self.rate_preset_hint, self.rate_cq_frame, self.rate_bitrate_frame):
+            w.pack_forget()
+        mode = RATE_CONTROL_LABELS.get(self.rate_control_mode.get(), "preset")
+        if mode == "cq":
+            self.rate_cq_frame.pack(side="left", fill="x", expand=True)
+        elif mode == "bitrate":
+            self.rate_bitrate_frame.pack(side="left", fill="x", expand=True)
+        else:
+            self.rate_preset_hint.pack(side="left", fill="x", expand=True)
+
+    def _update_rate_control_state(self):
+        quality_key = QUALITY_LABELS[self.quality.get()]
+        allowed = (
+            not self.running
+            and self.input_kind not in ("hdr10", "dv_strip")
+            and quality_key in ("fast", "standard", "fine")
+        )
+        self.rate_mode_combo.configure(state="readonly" if allowed else "disabled")
+        self.custom_cq_scale.configure(state="normal" if allowed else "disabled")
+        self.target_bitrate_entry.configure(state="normal" if allowed else "disabled")
+        for b in self.bitrate_pill_buttons:
+            b.configure(state="normal" if allowed else "disabled")
+
+    def _on_rate_control_mode_changed(self):
+        self._sync_rate_control_ui()
+        self._update_advanced_toggle_text()
+        self.update_encoding_note()
+
+    def _on_custom_cq_slider(self, val):
+        if self._updating_sliders:
+            return
+        snapped = max(CUSTOM_CQ_MIN, min(CUSTOM_CQ_MAX, int(round(float(val)))))
+        self._updating_sliders = True
+        self.custom_cq_var.set(snapped)
+        self._updating_sliders = False
+        self.custom_cq_text.set(f"{snapped}（越大越小）")
+        self._update_advanced_toggle_text()
+        self.update_encoding_note()
+
+    def _set_bitrate_preset(self, val: str):
+        self.target_bitrate_var.set(val)
+        self._update_advanced_toggle_text()
+        self.update_encoding_note()
+
+    def _on_bitrate_var_changed(self):
+        if RATE_CONTROL_LABELS.get(self.rate_control_mode.get()) == "bitrate":
+            self._update_advanced_toggle_text()
+            self.update_encoding_note()
+
+    def _on_quality_selected(self):
+        self._update_rate_control_state()
+        self._update_advanced_toggle_text()
+        self.update_encoding_note()
+
     def _update_advanced_toggle_text(self):
         arrow = "▾ 收起微调 / 高级" if self.advanced_expanded else "▸ 曲线微调 / 高级"
         g_ov, b_ov, p_ov = self._current_curve_overrides()
-        has_custom = any(v is not None for v in (g_ov, b_ov, p_ov)) or bool(self.background_mode.get())
+        cq_ov, bps_ov = self._current_rate_control_overrides()
+        has_custom = (
+            any(v is not None for v in (g_ov, b_ov, p_ov, cq_ov, bps_ov))
+            or bool(self.background_mode.get())
+        )
         style_key = STYLE_LABELS[self.hdr_style.get()]
         if style_key == "rtx_hdr":
             tag = "（RTX 参数）"
@@ -1157,18 +1441,26 @@ class App:
             self.rtx_status_label.configure(style="RtxWarn.TLabel")
 
     def _sync_advanced_subpanel(self):
-        for panel in (self.curve_panel, self.vivid_panel, self.rtx_panel, self.adv_footer):
+        for panel in (self.curve_panel, self.vivid_panel, self.rtx_panel,
+                      self.rate_control_div, self.rate_control_row, self.adv_footer):
             panel.pack_forget()
         style_key = STYLE_LABELS[self.hdr_style.get()]
         if style_key in ("balanced", "natural"):
             self.curve_panel.pack(fill="x")
+            self.rate_control_div.pack(fill="x", pady=(6, 5))
+            self.rate_control_row.pack(fill="x")
             self.adv_footer.pack(fill="x", pady=(5, 0))
         elif style_key == "rtx_hdr":
             self.rtx_panel.pack(fill="x")
+            self.rate_control_div.pack(fill="x", pady=(6, 5))
+            self.rate_control_row.pack(fill="x")
             self._sync_rtx_status_banner()
         else:
             self.vivid_panel.pack(fill="x")
+            self.rate_control_div.pack(fill="x", pady=(6, 5))
+            self.rate_control_row.pack(fill="x")
             self.adv_footer.pack(fill="x", pady=(5, 0))
+        self._update_rate_control_state()
         self._update_advanced_toggle_text()
 
     def _fit_window_height_for_drawer(self, expanding: bool):
@@ -1182,8 +1474,9 @@ class App:
         screen_h = self.root.winfo_screenheight()
         max_h = max(560, screen_h - 80)
         if expanding:
-            self._pre_drawer_height = cur_h
-            req_h = self.box.winfo_reqheight() + int(round(10 * self.dpi_scale))
+            if not getattr(self, "_pre_drawer_height", None):
+                self._pre_drawer_height = cur_h
+            req_h = self.box.winfo_reqheight() + int(round(36 * self.dpi_scale))
             if req_h > cur_h:
                 self.root.geometry(f"{cur_w}x{min(req_h, max_h)}")
         elif hasattr(self, "_pre_drawer_height") and self._pre_drawer_height:
@@ -1377,19 +1670,26 @@ class App:
             elif is_lossless and not info.get("lossless"):
                 notes.append(f"提示：{info.get('label', enc_key)} 不支持 10-bit HEVC 无损编码，画面无损档请改用“自动”或“CPU 软件编码”。")
         if is_rtx_sdr and is_lossless:
-            notes.append("提示：NVIDIA RTX AI HDR 引擎仅支持有损档位，请改用“快速试转”“标准画质”“精细画质”或“接近原片大小”。")
+            notes.append("提示：NVIDIA RTX AI HDR 引擎仅支持有损档位，请改用“极速轻量”“标准画质”“精细画质”或“接近原片大小”。")
         elif is_lossless:
             notes.append("画面无损会逐帧保留 HDR 处理后的像素（输出体积常为原片 5～15 倍），导出后默认逐帧校验（可点“停止并保留”跳过）；若优先控制体积，请选择“接近原片大小（有损）”。")
         elif quality_key == "source-size":
             notes.append("接近原片大小（有损）：按原文件大小和所选音轨自动分配视频码率；试转按片段时长折算，实际体积随画面复杂度略有浮动。")
-        elif not is_rtx_sdr and enc_key == "vulkan":
-            notes.append("Vulkan 全显存零拷贝（实验）：解码 → GPU 着色器 → hevc_vulkan 全程驻留显存，免 PCIe 回读（需显卡驱动支持 Vulkan Video 10-bit 编码）。")
-        elif not is_rtx_sdr and self.multipass.get() and enc_key in ("auto", "nvenc"):
-            notes.append("NVENC 双遍分析已启用：码率分配更精细，耗时约增加 30%～80%。")
+        else:
+            cq_ov, bps_ov = self._current_rate_control_overrides()
+            if bps_ov is not None:
+                notes.append(f"自定义目标码率已启用：按 {bps_ov:g} Mbps VBR 编码（保留当前档位编码速度预设）。")
+            elif cq_ov is not None:
+                notes.append(f"自定义质量值已启用：CQ/ICQ/CQP/CRF = {cq_ov}（数值越大体积越小）。")
+            elif not is_rtx_sdr and enc_key == "vulkan":
+                notes.append("Vulkan 全显存零拷贝（实验）：解码 → GPU 着色器 → hevc_vulkan 全程驻留显存，免 PCIe 回读（需显卡驱动支持 Vulkan Video 10-bit 编码）。")
+            elif not is_rtx_sdr and self.multipass.get() and enc_key in ("auto", "nvenc"):
+                notes.append("NVENC 双遍分析已启用：码率分配更精细，耗时约增加 30%～80%。")
         if not is_rtx_sdr and self.background_mode.get():
             notes.append("后台低占用模式已开启：解码与滤镜限制 ≤4 线程（速度略降，前台更流畅）。")
         self.encoding_note.set("\n".join(notes))
         self.update_multipass_state()
+        self._update_rate_control_state()
 
     def path_row(self, parent, title, var, command, label):
         row = ttk.Frame(parent)
@@ -1815,6 +2115,11 @@ class App:
                     output = str(mkv_dest)
                     self.output.set(output)
 
+        try:
+            custom_cq, target_bitrate_mbps = self._current_rate_control_overrides(strict=True)
+        except ConversionError as err:
+            messagebox.showinfo("码控参数无效", str(err))
+            return None
         g_ov, b_ov, p_ov = self._current_curve_overrides()
         return dict(
             source=source,
@@ -1826,6 +2131,8 @@ class App:
             audio_effect=audio_effect,
             multipass=bool(self.multipass.get()),
             background_mode=bool(self.background_mode.get()),
+            custom_cq=custom_cq,
+            target_bitrate_mbps=target_bitrate_mbps,
             curve_gamma=g_ov,
             curve_base_nits=b_ov,
             curve_peak_nits=p_ov,
@@ -1865,6 +2172,8 @@ class App:
             audio_effect=cfg["audio_effect"],
             multipass=cfg["multipass"],
             background_mode=cfg["background_mode"],
+            custom_cq=cfg["custom_cq"],
+            target_bitrate_mbps=cfg["target_bitrate_mbps"],
             curve_gamma=cfg["curve_gamma"],
             curve_base_nits=cfg["curve_base_nits"],
             curve_peak_nits=cfg["curve_peak_nits"],
@@ -1881,6 +2190,8 @@ class App:
                 curve_base_nits=cfg["curve_base_nits"],
                 curve_peak_nits=cfg["curve_peak_nits"],
                 rtx_max_luminance=cfg["rtx_max_luminance"],
+                custom_cq=cfg["custom_cq"],
+                target_bitrate_mbps=cfg["target_bitrate_mbps"],
             ),
         )
         self.task_queue.append(task)
@@ -1890,15 +2201,12 @@ class App:
         self.output.set(self._next_output_path(source_path, f"_HDR{ext}"))
         self.status.set(f"已加入任务列表：{source_path.name}（共 {len(self._pending_tasks())} 项等待执行）。")
 
-    def batch_add_to_queue(self):
-        if self.running:
-            return
-        files = filedialog.askopenfilenames(
-            title="批量选择要加入任务列表的视频（应用当前画质／风格／编码器设置）",
-            filetypes=[("视频", "*.mp4 *.mov *.mkv *.avi *.webm *.m4v *.ts"), ("所有文件", "*.*")],
-        )
-        if not files:
-            return
+    def _append_files_to_queue(self, files: list[Path | str]) -> int:
+        try:
+            custom_cq, target_bitrate_mbps = self._current_rate_control_overrides(strict=True)
+        except ConversionError as err:
+            messagebox.showinfo("码控参数无效", str(err))
+            return 0
         resolution = RESOLUTION_LABELS[self.resolution.get()]
         hdr_style = STYLE_LABELS[self.hdr_style.get()]
         quality = QUALITY_LABELS[self.quality.get()]
@@ -1930,6 +2238,8 @@ class App:
                 audio_effect=audio_effect,
                 multipass=multipass,
                 background_mode=background_mode,
+                custom_cq=custom_cq,
+                target_bitrate_mbps=target_bitrate_mbps,
                 curve_gamma=g_ov,
                 curve_base_nits=b_ov,
                 curve_peak_nits=p_ov,
@@ -1943,13 +2253,29 @@ class App:
                     out, hdr_style, quality, resolution, audio_effect, None, None,
                     curve_gamma=g_ov, curve_base_nits=b_ov, curve_peak_nits=p_ov,
                     rtx_max_luminance=rtx_lum,
+                    custom_cq=custom_cq, target_bitrate_mbps=target_bitrate_mbps,
                 ),
             )
             self.task_queue.append(task)
             added += 1
         self.refresh_queue_ui()
+        if added and self.task_queue:
+            self.queue_tree.see(self.task_queue[-1].task_id)
+        return added
+
+    def batch_add_to_queue(self):
+        if self.running:
+            return
+        files = filedialog.askopenfilenames(
+            title="批量选择要加入任务列表的视频（应用当前画质／风格／编码器设置）",
+            filetypes=[("视频", "*.mp4 *.mov *.mkv *.avi *.webm *.m4v *.ts *.m2ts"), ("所有文件", "*.*")],
+        )
+        if not files:
+            return
+        videos = collect_dropped_video_files(list(files))
+        added = self._append_files_to_queue(videos)
         if added:
-            self.status.set(f"已批量加入 {added} 个视频到任务列表（同封装默认导出，共 {len(self._pending_tasks())} 项等待执行）。")
+            self.status.set(f"已批量加入 {added} 个视频到任务列表（按集数自然排序，共 {len(self._pending_tasks())} 项等待执行）。")
 
     def _pending_tasks(self) -> list[QueueTask]:
         return [t for t in self.task_queue if t.status == "pending"]
@@ -1972,7 +2298,7 @@ class App:
         fail_cnt = sum(1 for t in self.task_queue if t.status == "failed")
         total_cnt = len(self.task_queue)
         if total_cnt == 0:
-            self.queue_summary.set("暂无任务，可直接转换或点击“加入任务列表”排队执行")
+            self.queue_summary.set("暂无任务 · 可直接拖入多个视频或整个文件夹加入队列")
         else:
             parts = [f"共 {total_cnt} 项", f"等待 {pending_cnt}"]
             if done_cnt:
@@ -2110,6 +2436,8 @@ class App:
             hdr_style=cfg["hdr_style"],
             multipass=cfg["multipass"],
             background_mode=cfg["background_mode"],
+            custom_cq=cfg["custom_cq"],
+            target_bitrate_mbps=cfg["target_bitrate_mbps"],
             curve_gamma=cfg["curve_gamma"],
             curve_base_nits=cfg["curve_base_nits"],
             curve_peak_nits=cfg["curve_peak_nits"],
@@ -2166,6 +2494,8 @@ class App:
                     hdr_style=task.hdr_style,
                     multipass=task.multipass,
                     background_mode=task.background_mode,
+                    custom_cq=task.custom_cq,
+                    target_bitrate_mbps=task.target_bitrate_mbps,
                     curve_gamma=task.curve_gamma,
                     curve_base_nits=task.curve_base_nits,
                     curve_peak_nits=task.curve_peak_nits,
@@ -2243,6 +2573,7 @@ class App:
             state="normal" if (not busy and bool(self.audio_tracks_meta or self.subtitle_tracks_meta)) else "disabled"
         )
         self.update_multipass_state()
+        self._update_rate_control_state()
         self.refresh_queue_ui()
 
     def toggle_pause(self):
@@ -2668,12 +2999,14 @@ class App:
             self.status.set("正在停止转换…")
             self.root.after(200, self.close_after_cancel)
         else:
+            self._uninstall_win32_drop_target()
             self.root.destroy()
 
     def close_after_cancel(self):
         if self.running:
             self.root.after(200, self.close_after_cancel)
         else:
+            self._uninstall_win32_drop_target()
             self.root.destroy()
 
 

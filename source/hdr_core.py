@@ -31,8 +31,15 @@ import uuid
 from fractions import Fraction
 from typing import Callable
 
-VERSION = "1.7.0"
+VERSION = "1.7.1"
 SUPPORTED_OUTPUT_CONTAINERS = (".mp4", ".mkv")
+SUPPORTED_VIDEO_EXTENSIONS = frozenset({
+    ".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".ts", ".m2ts", ".flv", ".wmv", ".mpg", ".mpeg",
+})
+CUSTOM_CQ_MIN = 14
+CUSTOM_CQ_MAX = 34
+CUSTOM_BITRATE_MIN_MBPS = 0.5
+CUSTOM_BITRATE_MAX_MBPS = 200.0
 MP4_COPY_AUDIO_CODECS = frozenset({"aac", "ac3", "eac3", "dts", "flac", "alac", "mp3", "opus"})
 MP4_TEXT_SUBTITLE_CODECS = frozenset({"subrip", "srt", "ass", "ssa", "webvtt", "mov_text", "text"})
 BITMAP_SUBTITLE_CODECS = frozenset({"hdmv_pgs_subtitle", "dvd_subtitle", "dvb_subtitle", "xsub", "pgssub"})
@@ -1359,6 +1366,8 @@ class Options:
     gpu_filter: str = "auto"
     multipass: bool = False
     background_mode: bool = False
+    custom_cq: int | None = None
+    target_bitrate_mbps: float | None = None
     curve_gamma: float | None = None
     curve_base_nits: float | None = None
     curve_peak_nits: float | None = None
@@ -1453,8 +1462,72 @@ def detect_rtx_hdr_engine(force: bool = False, detected_encoders: dict | None = 
     return dict(result)
 
 
+def natural_sort_key(text: str) -> list:
+    """Sort filenames in natural human/episode order (e.g. E2 before E10)."""
+    return [int(part) if part.isdigit() else part.lower() for part in re.split(r"(\d+)", str(text))]
+
+
+def collect_dropped_video_files(paths: list[str | Path]) -> list[Path]:
+    """Expand dropped files and folders into a deduplicated, naturally-sorted list of video files."""
+    seen: set[str] = set()
+    collected: list[Path] = []
+
+    def _add_file(p: Path):
+        if p.suffix.lower() not in SUPPORTED_VIDEO_EXTENSIONS:
+            return
+        norm = os.path.normcase(os.path.abspath(str(p)))
+        if norm not in seen:
+            seen.add(norm)
+            collected.append(p)
+
+    # Sort top-level entries naturally, and expand folders recursively in natural episode order.
+    raw_paths = [Path(raw) for raw in paths if raw]
+    raw_paths.sort(key=lambda p: natural_sort_key(p.name))
+    for item in raw_paths:
+        if item.is_file():
+            _add_file(item)
+        elif item.is_dir():
+            sub_files = [f for f in item.rglob("*") if f.is_file() and f.suffix.lower() in SUPPORTED_VIDEO_EXTENSIONS]
+            sub_files.sort(key=lambda f: (
+                len(f.relative_to(item).parts) > 1,
+                [natural_sort_key(part) for part in f.relative_to(item).parts],
+            ))
+            for f in sub_files:
+                _add_file(f)
+    return collected
+
+
+def _resolve_rate_control_overrides(opts: Options) -> tuple[int | None, int | None]:
+    """Validate optional custom CQ/CRF or target bitrate (Mbps) overrides for lossy quality tiers."""
+    if opts.custom_cq is not None and opts.target_bitrate_mbps is not None:
+        raise ConversionError("不能同时指定自定义质量值 (--cq) 和目标码率 (--bitrate)，请二选一。")
+    if opts.quality not in ("fast", "standard", "fine"):
+        return None, None
+    if opts.custom_cq is not None:
+        if isinstance(opts.custom_cq, bool):
+            raise ConversionError("自定义质量值 (--cq) 无效。")
+        try:
+            cq = int(round(float(opts.custom_cq)))
+        except (TypeError, ValueError, OverflowError):
+            raise ConversionError("自定义质量值 (--cq) 必须是整数。") from None
+        if not (CUSTOM_CQ_MIN <= cq <= CUSTOM_CQ_MAX):
+            raise ConversionError(f"自定义质量值 (--cq) 需在 {CUSTOM_CQ_MIN} 至 {CUSTOM_CQ_MAX} 之间（数值越大体积越小）。")
+        return cq, None
+    if opts.target_bitrate_mbps is not None:
+        if isinstance(opts.target_bitrate_mbps, bool):
+            raise ConversionError("自定义目标码率 (--bitrate) 无效。")
+        mbps = _finite_number(opts.target_bitrate_mbps)
+        if mbps is None or not (CUSTOM_BITRATE_MIN_MBPS <= mbps <= CUSTOM_BITRATE_MAX_MBPS):
+            raise ConversionError(
+                f"自定义目标码率 (--bitrate) 需在 {CUSTOM_BITRATE_MIN_MBPS:g} 至 {CUSTOM_BITRATE_MAX_MBPS:g} Mbps 之间。"
+            )
+        return None, int(round(mbps * 1_000_000.0))
+    return None, None
+
+
 def build_rtx_hdr_command(opts: Options, exe_path: str, input_path: str,
-                          output_video_path: str, target_bps: int | None = None) -> list[str]:
+                          output_video_path: str, target_bps: int | None = None,
+                          custom_cq: int | None = None) -> list[str]:
     """Build a DrC0ns0le/RTXVideoProcessor CLI invocation for Tensor Core TrueHDR SDR->HDR10."""
     max_lum = max(400, min(1500, int(round(opts.rtx_max_luminance))))
     mid_gray = max(10, min(50, int(round(opts.rtx_middle_gray))))
@@ -1470,12 +1543,14 @@ def build_rtx_hdr_command(opts: Options, exe_path: str, input_path: str,
         "--thdr-contrast", str(contrast),
         "--thdr-saturation", str(saturation),
     ]
-    if opts.quality == "source-size" and target_bps and target_bps > 0:
+    preset_only = {"fast": "p2", "standard": "p4", "fine": "p6", "source-size": "p6"}
+    preset = preset_only.get(opts.quality, "p4")
+    if target_bps and target_bps > 0:
         mbps = max(0.5, target_bps / 1_000_000.0)
-        cmd += ["--nvenc-preset", "p6", "--nvenc-rc", "vbr", "--nvenc-bitrate", f"{mbps:.2f}"]
+        cmd += ["--nvenc-preset", preset, "--nvenc-rc", "vbr", "--nvenc-bitrate", f"{mbps:.2f}"]
     else:
-        preset_map = {"fast": ("p2", "25"), "standard": ("p5", "23"), "fine": ("p6", "21")}
-        preset, qp = preset_map.get(opts.quality, ("p5", "23"))
+        default_qp = {"fast": 28, "standard": 25, "fine": 22}.get(opts.quality, 25)
+        qp = str(custom_cq if custom_cq is not None else default_qp)
         cmd += ["--nvenc-preset", preset, "--nvenc-rc", "constqp", "--nvenc-qp", qp]
     return cmd
 
@@ -1554,8 +1629,9 @@ def _source_size_budget(opts: Options, info: dict, video_seconds: float, audio: 
 
 
 def _hardware_encoder_args(encoder_key: str, quality: str, multipass: bool = False,
-                           qsv_extbrc: bool = False, target_bps: int | None = None) -> tuple[list[str], dict]:
-    if quality == "source-size":
+                           qsv_extbrc: bool = False, target_bps: int | None = None,
+                           custom_cq: int | None = None) -> tuple[list[str], dict]:
+    if target_bps is not None or quality == "source-size":
         if not target_bps or target_bps <= 0:
             raise ConversionError("缺少视频目标码率。")
         codec = ENCODER_SPECS[encoder_key]["codec"]
@@ -1565,16 +1641,22 @@ def _hardware_encoder_args(encoder_key: str, quality: str, multipass: bool = Fal
                 "-b:v", str(target_bps), "-maxrate:v", str(2 * target_bps), "-bufsize:v", str(2 * target_bps),
             ]
             return flags, dict(codec="hevc_vulkan", preset="vulkan", crf=None, quality_control=f"Vulkan VBR {target_bps} bit/s")
-        presets = {"nvenc": "p6", "qsv": "slow", "amf": "quality"}
-        preset = presets[encoder_key]
+        preset_table = {
+            "nvenc": {"fast": "p2", "standard": "p4", "fine": "p7" if multipass else "p6", "source-size": "p6"},
+            "qsv": {"fast": "veryfast", "standard": "faster", "fine": "slow", "source-size": "slow"},
+            "amf": {"fast": "speed", "standard": "balanced", "fine": "quality", "source-size": "quality"},
+        }
+        preset = preset_table[encoder_key].get(quality, preset_table[encoder_key]["source-size"])
         flags = ["-c:v", codec, "-profile:v", "main10", "-pix_fmt", "p010le"]
         if encoder_key == "nvenc":
-            flags += ["-preset", preset, "-tune", "hq", "-rc", "vbr", "-spatial-aq", "1"]
+            flags += ["-preset", preset, "-tune", "hq", "-rc", "vbr"]
+            if quality in ("fine", "source-size"):
+                flags += ["-spatial-aq", "1"]
             if multipass:
                 flags += ["-multipass", "qres"]
         elif encoder_key == "qsv":
             flags += ["-preset", preset]
-            if qsv_extbrc:
+            if qsv_extbrc and quality != "fast":
                 flags += ["-extbrc", "1"]
         else:
             flags += ["-bitdepth", "10", "-usage", "transcoding", "-quality", preset,
@@ -1584,86 +1666,67 @@ def _hardware_encoder_args(encoder_key: str, quality: str, multipass: bool = Fal
     if encoder_key == "nvenc":
         mp_args = ["-multipass", "qres"] if multipass else []
         mp_suffix = " (multipass)" if multipass else ""
-        if quality == "fine":
-            fine_preset = "p7" if multipass else "p6"
-            fine_qc = "VBR CQ 21 (multipass)" if multipass else "VBR CQ 21 (1-pass)"
+        if quality == "lossless":
             return (
-                ["-c:v", "hevc_nvenc", "-profile:v", "main10", "-pix_fmt", "p010le",
-                 "-preset", fine_preset, "-tune", "hq", *mp_args, "-rc", "vbr", "-cq", "21",
-                 "-b:v", "0", "-spatial-aq", "1"],
-                dict(codec="hevc_nvenc", preset=fine_preset, crf=None, quality_control=fine_qc),
-            )
-        configs = {
-            "fast": (
-                ["-c:v", "hevc_nvenc", "-profile:v", "main10", "-pix_fmt", "p010le",
-                 "-preset", "p2", "-tune", "hq", *mp_args, "-rc", "vbr", "-cq", "25", "-b:v", "0"],
-                dict(codec="hevc_nvenc", preset="p2", crf=None, quality_control="VBR CQ 25" + mp_suffix),
-            ),
-            "standard": (
-                ["-c:v", "hevc_nvenc", "-profile:v", "main10", "-pix_fmt", "p010le",
-                 "-preset", "p5", "-tune", "hq", *mp_args, "-rc", "vbr", "-cq", "23", "-b:v", "0"],
-                dict(codec="hevc_nvenc", preset="p5", crf=None, quality_control="VBR CQ 23" + mp_suffix),
-            ),
-            "lossless": (
                 ["-c:v", "hevc_nvenc", "-profile:v", "main10", "-pix_fmt", "p010le",
                  "-preset", "p4", "-tune", "lossless"],
                 dict(codec="hevc_nvenc", preset="p4", crf=None, quality_control="NVENC Lossless"),
-            ),
-        }
-        return configs[quality]
+            )
+        if quality == "fine":
+            fine_preset = "p7" if multipass else "p6"
+            cq = str(custom_cq if custom_cq is not None else 22)
+            fine_qc = f"VBR CQ {cq} (multipass)" if multipass else f"VBR CQ {cq} (1-pass)"
+            return (
+                ["-c:v", "hevc_nvenc", "-profile:v", "main10", "-pix_fmt", "p010le",
+                 "-preset", fine_preset, "-tune", "hq", *mp_args, "-rc", "vbr", "-cq", cq,
+                 "-b:v", "0", "-spatial-aq", "1"],
+                dict(codec="hevc_nvenc", preset=fine_preset, crf=None, quality_control=fine_qc),
+            )
+        tier_map = {"fast": ("p2", 28), "standard": ("p4", 25)}
+        preset, default_cq = tier_map[quality]
+        cq = str(custom_cq if custom_cq is not None else default_cq)
+        return (
+            ["-c:v", "hevc_nvenc", "-profile:v", "main10", "-pix_fmt", "p010le",
+             "-preset", preset, "-tune", "hq", *mp_args, "-rc", "vbr", "-cq", cq, "-b:v", "0"],
+            dict(codec="hevc_nvenc", preset=preset, crf=None, quality_control=f"VBR CQ {cq}" + mp_suffix),
+        )
     if encoder_key == "qsv":
         if quality == "lossless":
             raise ConversionError("Intel 显卡加速 (QSV) 不支持 10-bit HEVC 无损编码，画面无损档请改用“自动”或“CPU 软件编码”。")
         # Keep QSV fast tier unencumbered by ExtBRC/MBBRC so Intel iGPUs reach peak 4K throughput.
         extbrc_args = ["-extbrc", "1", "-mbbrc", "1", "-adaptive_i", "1", "-adaptive_b", "1"] if qsv_extbrc else []
         extbrc_suffix = " + ExtBRC" if qsv_extbrc else ""
-        configs = {
-            "fast": (
-                ["-c:v", "hevc_qsv", "-profile:v", "main10", "-pix_fmt", "p010le",
-                 "-preset", "veryfast", "-global_quality", "23"],
-                dict(codec="hevc_qsv", preset="veryfast", crf=None, quality_control="ICQ 23"),
-            ),
-            "standard": (
-                ["-c:v", "hevc_qsv", "-profile:v", "main10", "-pix_fmt", "p010le",
-                 "-preset", "medium", "-global_quality", "21", *extbrc_args],
-                dict(codec="hevc_qsv", preset="medium", crf=None, quality_control="ICQ 21" + extbrc_suffix),
-            ),
-            "fine": (
-                ["-c:v", "hevc_qsv", "-profile:v", "main10", "-pix_fmt", "p010le",
-                 "-preset", "slow", "-global_quality", "19", *extbrc_args],
-                dict(codec="hevc_qsv", preset="slow", crf=None, quality_control="ICQ 19" + extbrc_suffix),
-            ),
+        tier_map = {
+            "fast": ("veryfast", 26, False),
+            "standard": ("faster", 23, True),
+            "fine": ("slow", 20, True),
         }
-        return configs[quality]
+        preset, default_icq, allow_ext = tier_map[quality]
+        icq = str(custom_cq if custom_cq is not None else default_icq)
+        extra = extbrc_args if allow_ext else []
+        suffix = extbrc_suffix if allow_ext else ""
+        return (
+            ["-c:v", "hevc_qsv", "-profile:v", "main10", "-pix_fmt", "p010le",
+             "-preset", preset, "-global_quality", icq, *extra],
+            dict(codec="hevc_qsv", preset=preset, crf=None, quality_control=f"ICQ {icq}" + suffix),
+        )
     if encoder_key == "amf":
         if quality == "lossless":
             raise ConversionError("AMD 显卡加速 (AMF) 不支持 10-bit HEVC 无损编码，画面无损档请改用“自动”或“CPU 软件编码”。")
-        configs = {
-            "fast": (
-                ["-c:v", "hevc_amf", "-profile:v", "main10", "-bitdepth", "10", "-pix_fmt", "p010le",
-                 "-usage", "transcoding", "-quality", "speed", "-rc", "cqp", "-qp_i", "25", "-qp_p", "25",
-                 "-header_insertion_mode", "gop"],
-                dict(codec="hevc_amf", preset="speed", crf=None, quality_control="CQP 25"),
-            ),
-            "standard": (
-                ["-c:v", "hevc_amf", "-profile:v", "main10", "-bitdepth", "10", "-pix_fmt", "p010le",
-                 "-usage", "transcoding", "-quality", "balanced", "-rc", "cqp", "-qp_i", "23", "-qp_p", "23",
-                 "-header_insertion_mode", "gop"],
-                dict(codec="hevc_amf", preset="balanced", crf=None, quality_control="CQP 23"),
-            ),
-            "fine": (
-                ["-c:v", "hevc_amf", "-profile:v", "main10", "-bitdepth", "10", "-pix_fmt", "p010le",
-                 "-usage", "transcoding", "-quality", "quality", "-rc", "cqp", "-qp_i", "21", "-qp_p", "21",
-                 "-header_insertion_mode", "gop"],
-                dict(codec="hevc_amf", preset="quality", crf=None, quality_control="CQP 21"),
-            ),
-        }
-        return configs[quality]
+        tier_map = {"fast": ("speed", 28), "standard": ("balanced", 25), "fine": ("quality", 22)}
+        preset, default_qp = tier_map[quality]
+        qp = str(custom_cq if custom_cq is not None else default_qp)
+        return (
+            ["-c:v", "hevc_amf", "-profile:v", "main10", "-bitdepth", "10", "-pix_fmt", "p010le",
+             "-usage", "transcoding", "-quality", preset, "-rc", "cqp", "-qp_i", qp, "-qp_p", qp,
+             "-header_insertion_mode", "gop"],
+            dict(codec="hevc_amf", preset=preset, crf=None, quality_control=f"CQP {qp}"),
+        )
     if encoder_key == "vulkan":
         if quality == "lossless":
             raise ConversionError("Vulkan 零拷贝编码不支持 10-bit HEVC 无损模式，画面无损档请改用“自动”或“CPU 软件编码”。")
-        qp_map = {"fast": "25", "standard": "23", "fine": "21"}
-        qp = qp_map[quality]
+        default_qp = {"fast": 28, "standard": 25, "fine": 22}[quality]
+        qp = str(custom_cq if custom_cq is not None else default_qp)
         return (
             ["-c:v", "hevc_vulkan", "-profile:v", "main10", "-async_depth", "4", "-qp", qp],
             dict(codec="hevc_vulkan", preset="vulkan", crf=None, quality_control=f"Vulkan QP {qp}"),
@@ -2211,10 +2274,13 @@ def build_command(opts: Options, info: dict, destination: Path,
         and any(s.get("codec_type") == "attachment" for s in info.get("streams", []))
     )
 
+    custom_cq, custom_bps = (None, None) if stream_copy else _resolve_rate_control_overrides(opts)
+
     size_budget = None
     if opts.quality == "source-size" and not stream_copy:
         size_budget = _source_size_budget(opts, info, p["duration"], active_audio, selected_subs,
                                           container, copy_attachments)
+    effective_target_bps = size_budget["video_bps"] if size_budget else custom_bps
 
     args += ["-i", opts.source]
     timed_mkv = is_mkv and not stream_copy and opts.duration is not None
@@ -2250,7 +2316,8 @@ def build_command(opts: Options, info: dict, destination: Path,
             opts.quality,
             multipass=bool(opts.multipass),
             qsv_extbrc=qsv_extbrc,
-            target_bps=size_budget["video_bps"] if size_budget else None,
+            target_bps=effective_target_bps,
+            custom_cq=custom_cq,
         )
         video_codec = enc_meta["codec"]
         preset = enc_meta["preset"]
@@ -2298,10 +2365,11 @@ def build_command(opts: Options, info: dict, destination: Path,
         if video_bsfs:
             args += ["-bsf:v", ",".join(video_bsfs)]
     else:
-        preset, crf = {"fast": ("ultrafast", 21), "standard": ("fast", 19),
-                       "fine": ("medium", 18), "source-size": ("medium", None), "lossless": ("fast", None)}[opts.quality]
+        preset, default_crf = {"fast": ("ultrafast", 24), "standard": ("fast", 21),
+                               "fine": ("medium", 18), "source-size": ("medium", None), "lossless": ("fast", None)}[opts.quality]
+        crf = None if (lossless_video or effective_target_bps) else (custom_cq if custom_cq is not None else default_crf)
         video_codec = "libx265"
-        quality_control = "x265 lossless=1" if lossless_video else f"CRF {crf}"
+        quality_control = "x265 lossless=1" if lossless_video else (f"CRF {crf}" if crf is not None else "")
         if video_operation == "dv_reencode":
             vf = dv_filter_chain(w, h, pix_fmt="yuv420p10le")
         else:
@@ -2316,10 +2384,10 @@ def build_command(opts: Options, info: dict, destination: Path,
         args += ["-vf", vf, "-c:v", "libx265", "-preset", preset]
         if crf is not None:
             args += ["-crf", str(crf)]
-        elif size_budget:
-            target_bps = size_budget["video_bps"]
-            args += ["-b:v", str(target_bps), "-maxrate:v", str(2 * target_bps), "-bufsize:v", str(2 * target_bps)]
-            quality_control = f"ABR {target_bps} bit/s"
+        elif effective_target_bps:
+            args += ["-b:v", str(effective_target_bps), "-maxrate:v", str(2 * effective_target_bps),
+                     "-bufsize:v", str(2 * effective_target_bps)]
+            quality_control = f"ABR {effective_target_bps} bit/s"
         args += [
             "-profile:v", "main10", "-pix_fmt", "yuv420p10le", "-x265-params", params,
             "-g", str(max(1, round(p["fps"] * 4))), "-fps_mode", "passthrough", "-enc_time_base", "filter",
@@ -2415,6 +2483,8 @@ def build_command(opts: Options, info: dict, destination: Path,
     expected_duration = max(0.0, end - max(opts.start, _video_offset(info, video_stream(info))))
     return args, dict(source=p, width=w, height=h, preset=preset, crf=crf,
                       size_budget=size_budget,
+                      custom_cq=custom_cq,
+                      target_bitrate_mbps=(round(custom_bps / 1_000_000.0, 2) if custom_bps else None),
                       curve_params=curve_params,
                       background_mode=bool(opts.background_mode),
                       container=container,
@@ -2851,18 +2921,20 @@ def _convert_rtx_hdr(opts: Options, source: Path, output: Path, info: dict,
             if proc and proc.stdout:
                 proc.stdout.close()
 
+    rtx_custom_cq, rtx_custom_bps = _resolve_rate_control_overrides(opts)
+    rtx_effective_bps = size_budget["video_bps"] if size_budget else rtx_custom_bps
     rtx_params = dict(
         max_luminance=max_lum,
         middle_gray=mid_gray,
         contrast=contrast,
         saturation=saturation,
     )
-    if opts.quality == "source-size" and size_budget:
-        qc_desc = f"RTX TrueHDR NVENC VBR {size_budget['video_bps']} bit/s"
-        rtx_preset = "p6"
+    rtx_preset = {"fast": "p2", "standard": "p4", "fine": "p6", "source-size": "p6"}.get(opts.quality, "p4")
+    if rtx_effective_bps:
+        qc_desc = f"RTX TrueHDR NVENC VBR {rtx_effective_bps} bit/s"
     else:
-        preset_map = {"fast": ("p2", "25"), "standard": ("p5", "23"), "fine": ("p6", "21")}
-        rtx_preset, rtx_qp = preset_map[opts.quality]
+        default_rtx_qp = {"fast": 28, "standard": 25, "fine": 22}.get(opts.quality, 25)
+        rtx_qp = rtx_custom_cq if rtx_custom_cq is not None else default_rtx_qp
         qc_desc = f"RTX TrueHDR NVENC ConstQP {rtx_qp}"
 
     temporary = output.with_name(f".{output.stem}.{uuid.uuid4().hex[:10]}.part{out_ext}")
@@ -2891,7 +2963,8 @@ def _convert_rtx_hdr(opts: Options, source: Path, output: Path, info: dict,
         rtx_raw_out = cache_path / "rtx_truehdr_video.mp4"
         rtx_cmd = build_rtx_hdr_command(
             opts, rtx_info["exe_path"], str(rtx_input), str(rtx_raw_out),
-            target_bps=size_budget["video_bps"] if size_budget else None,
+            target_bps=rtx_effective_bps,
+            custom_cq=rtx_custom_cq,
         )
         rtx_stage_msg = f"正在使用 NVIDIA RTX AI HDR（TrueHDR · {max_lum} nit）推理并编码…"
         plan = dict(
@@ -3519,6 +3592,10 @@ def cli():
                         help="为 NVIDIA NVENC 有损档启用双遍分析（画质略优但耗时增加）")
     parser.add_argument("--background", dest="background_mode", action="store_true",
                         help="后台低占用模式：限制解码与滤镜线程数（≤4 线程），为前台应用留出 CPU 空间")
+    parser.add_argument("--cq", dest="custom_cq", type=int, default=None,
+                        help=f"自定义质量值（{CUSTOM_CQ_MIN}–{CUSTOM_CQ_MAX}，覆盖 CQ/ICQ/CQP/CRF，数值越大体积越小；不可与 --bitrate 同用）")
+    parser.add_argument("--bitrate", dest="target_bitrate_mbps", type=float, default=None,
+                        help=f"自定义目标视频码率（单位 Mbps，{CUSTOM_BITRATE_MIN_MBPS:g}–{CUSTOM_BITRATE_MAX_MBPS:g}，如 7.5；不可与 --cq 同用）")
     parser.add_argument("--gamma", dest="curve_gamma", type=float, default=None,
                         help="微调暗部通透度 Gamma（2.00–2.50，仅对 balanced / natural 生效）")
     parser.add_argument("--base-nits", dest="curve_base_nits", type=float, default=None,
