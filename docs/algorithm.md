@@ -2,14 +2,20 @@
 
 ## 处理流程
 
-SDR 转 HDR10 提供三种独立管线（显卡有损编码默认经 Vulkan + `libplacebo` GLSL GPU 着色器执行；CPU / 无损编码经 `zscale` + LUT 浮点管线执行）：
+提供四种内置 SDR 风格与可选 RTX 外置引擎。着色可由 Vulkan / libplacebo 或 CPU 的 zscale 与 LUT 管线完成。
 
-- **影院均衡高光（`balanced`，1000 nit，默认）**：解析输入颜色信息 → `Gamma 2.2`（可微调 `2.00–2.50`）线性解码 → `BT.709→BT.2020` 线性色域变换 → 零凹陷通透暗部与 1000 nit（可微调 `400–1500 nit`）高光余量曲线 → PQ / BT.2020 → 10-bit YUV 4:2:0 → HEVC / MP4·MKV（默认 `MaxCLL = 1000 / MaxFALL = 260`，微调后自动联动更新）。
-- **柔和暗室保护（`natural`，450 nit）**：解析输入颜色信息 → `BT.1886`（可微调 `2.00–2.50`）线性解码 → `BT.709→BT.2020` 线性色域变换 → 保守等色度高光保护曲线（默认峰值 `450 nits`，可微调）→ PQ / BT.2020 → 10-bit YUV 4:2:0 → HEVC / MP4·MKV（默认 `MaxCLL = 450 / MaxFALL = 200`）。
-- **高对比风格（`vivid`，原版）**：解析输入颜色信息 → 浮点非线性 RGB → 色差增益（`U/V × 0.56`）→ 65,536 点一维对数曲线 / 等价着色器 → PQ / BT.2020 → 10-bit YUV 4:2:0 → HEVC / MP4·MKV（`MaxCLL = 1000 / MaxFALL = 1000`）。
+- **影院均衡高光（`balanced`，1000 nit，默认）**：解析输入颜色信息 → `Gamma 2.2`（可微调 `2.00–2.50`）线性解码 → `BT.709→BT.2020` 线性色域变换 → 零凹陷通透暗部与 1000 nit（可微调 `400–1500 nit`）高光余量曲线 → PQ / BT.2020 → 10-bit YUV 4:2:0 → HEVC / MP4·MKV（默认 `MaxCLL = 1000 / MaxFALL = 0`，微调后自动联动更新）。
+- **柔和暗室保护（`natural`，450 nit）**：解析输入颜色信息 → `BT.1886`（可微调 `2.00–2.50`）线性解码 → `BT.709→BT.2020` 线性色域变换 → 保守等色度高光保护曲线（默认峰值 `450 nits`，可微调）→ PQ / BT.2020 → 10-bit YUV 4:2:0 → HEVC / MP4·MKV（默认 `MaxCLL = 450 / MaxFALL = 0`）。
+- **高对比风格（`vivid`，原版）**：解析输入颜色信息 → 浮点非线性 RGB → 色差增益（`U/V × 0.56`）→ 65,536 点一维对数曲线 / 等价着色器 → PQ / BT.2020 → 10-bit YUV 4:2:0 → HEVC / MP4·MKV（`MaxCLL = 1000 / MaxFALL = 0`）。
 - **NVIDIA RTX AI HDR（`rtx_hdr`，可选外置引擎）**：通过外部 `RTXVideoProcessor.exe` + NVIDIA 官方 `nvngx_truehdr.dll` 在 RTX Tensor Core 上执行神经反色调映射，输出 10-bit HEVC 后由 FFmpeg 流复制封包多音轨、字幕与标准 HDR10 VUI / `Mastering display` / `MaxCLL` 元数据。
 
-前三种内置曲线均为确定性数学规则，不包含场景识别或凭空生成原片已丢失的高光细节；外置 `rtx_hdr` 引擎则采用 NVIDIA 专有 AI 模型逐帧分析亮度分布。
+### 自适应高光（adaptive）
+
+每帧先用面积平均缩小到 64×36，计算全画面平均亮度和高斯模糊后的局部亮度。对局部亮区扩展边界并平滑，可减少深色背景上大块白色边缘的亮圈。局部亮度和全帧均值分别占 70% 和 30%。在 8 位亮度 45 到 215 之间使用平滑权重过渡，场景切换时独立处理新帧。
+
+CPU 通过两张 49³ LUT、GPU 通过两个 GLSL 着色器计算亮部增强较弱和较强的两幅 PQ 画面。默认拐点为线性亮度 0.58，拐点以上的归一化亮度 t 使用 t³(4−3t) 平滑过渡，暗部增益随亮度升高减小。暖色权重由连续的 RGB 通道差估计，也可能影响肤色以外的暖色物体。亮度引导图在 10 位 PQ 域混合两个结果，暗背景小亮点获得较大权重，大片白色获得较小权重。
+
+可选 hqdn3d 和 deband 在 SDR 映射前执行。左右对比从处理前的原片分支，以 Gamma 2.2 和 240 nit 白位转换为 PQ，再与右侧结果同步拼接。内置 SDR 风格使用目标峰值作为 MaxCLL，未测量的 MaxFALL 填 0。外置 RTX 的 MKV 合并在缺少引擎 SEI 时使用峰值作为保守上限，具体值见报告。
 
 ## 颜色与亮度
 
@@ -27,8 +33,8 @@ SDR 转 HDR10 提供三种独立管线（显卡有损编码默认经 Vulkan + `l
    L(Y) = 235 · Y                                       ,  0 ≤ Y ≤ 0.58
    L(Y) = 235 · Y + 765 · ((Y - 0.58) / 0.42)^2.5       ,  0.58 < Y ≤ 1.0
    ```
-   对三通道施加**同一亮度增益** `gain = L(Y) / Y`（峰值按 `1000 / max(R, G, B)` 等比例限幅）。纯黑锚定 `0.00 nits`，暗木与室内阴影（`v = 0.05～0.20`）位于 `0.32～6.82 nits` 贴齐 Gamma 2.2，受光肤色稳在约 `174 / 1000 nits`（5.7 倍 PQ 余量），云层与雪地高亮段（`v = 0.80～0.90`）`dPQ/dv` 保持饱满陡峭，极亮灯光平滑冲至 `1000 nits`。
-3. **执行路径与元数据**：GPU 路径由 `//!HOOK MAIN` GLSL 着色器直接解析计算；CPU / 无损路径烘焙为缓存的 `49³` `.cube` 3D LUT 并经 `lut3d=interp=tetrahedral` 与 `spline36 + error_diffusion` 输出有限范围 `yuv420p10le`，写入 **`MaxCLL = 1000 / MaxFALL = 260`**。
+   对三通道施加同一亮度增益，当最高通道超过峰值时按比例限幅。高光段也可能放大原片中的压缩纹理。
+3. **执行路径与元数据**：GPU 路径由 `//!HOOK MAIN` GLSL 着色器直接解析计算；CPU / 无损路径烘焙为缓存的 `49³` `.cube` 3D LUT 并经 `lut3d=interp=tetrahedral` 与 `spline36 + error_diffusion` 输出有限范围 `yuv420p10le`，写入 **`MaxCLL = 1000 / MaxFALL = 0`**。
 
 ### 风格二：柔和暗室保护（`natural`，450 nit）
 
@@ -43,7 +49,7 @@ SDR 转 HDR10 提供三种独立管线（显卡有损编码默认经 Vulkan + `l
    L(Y) = 190 · Y                                       ,  0 ≤ Y ≤ 0.62
    L(Y) = 190 · Y + 260 · ((Y - 0.62) / 0.38)^2         ,  0.62 < Y ≤ 1.0
    ```
-3. **执行路径与元数据**：CPU / 无损路径采用 `49³` 四面体 `lut3d` 与 `spline36 + error_diffusion`；GPU 路径由 `//!HOOK MAIN` 着色器直接计算。写入 **`MaxCLL = 450 / MaxFALL = 200`**。
+3. **执行路径与元数据**：CPU / 无损路径采用 `49³` 四面体 `lut3d` 与 `spline36 + error_diffusion`；GPU 路径由 `//!HOOK MAIN` 着色器直接计算。写入 **`MaxCLL = 450 / MaxFALL = 0`**。
 
 ### 风格三：高对比风格（`vivid`，原版，适合动漫与暗景）
 
@@ -55,7 +61,7 @@ SDR 转 HDR10 提供三种独立管线（显卡有损编码默认经 Vulkan + `l
   q(x) = 0.65 × ln(1 + 5 × max(x, 0)) / ln(6)
   ```
   上限截断在 1000 尼特对应 PQ 码值；中性白 `x = 1` 得到 `q = 0.65`（约 390.5 尼特）。
-- **输出与元数据**：按 BT.2020 / PQ 解释并以 `bilinear + error_diffusion` 转为有限范围 `yuv420p10le`，写入 `MaxCLL / MaxFALL = 1000 / 1000` 预设上界标记。它不是以保持 SDR 色度学外观为目标的母版转换，暗部更沉、亮部更艳丽。
+- **输出与元数据** 使用 BT.2020 / PQ 及有限范围 yuv420p10le，MaxCLL 为 1000，MaxFALL 为 0。
 
 ## 杜比视界（DV）转 HDR10
 
@@ -77,7 +83,7 @@ SDR 转 HDR10 提供三种独立管线（显卡有损编码默认经 Vulkan + `l
 
 ## 编码策略
 
-支持 CPU 软件编码（`libx265`）与三种 Windows 显卡硬件编码器（`hevc_nvenc`、`hevc_qsv`、`hevc_amf`），默认按 `nvenc > qsv > amf > cpu` 自动选用通过自检的编码器。
+支持 libx265、NVIDIA NVENC、Intel QSV、AMD AMF 和实验性 Vulkan 编码。自动选择顺序为 nvenc > qsv > amf > cpu。
 
 ### CPU 软件编码（`libx265`）
 
@@ -94,7 +100,7 @@ SDR 转 HDR10 提供三种独立管线（显卡有损编码默认经 Vulkan + `l
 - **NVIDIA NVENC（`hevc_nvenc`）**：极速轻量 `p2 / VBR CQ 28`；标准 `p4 / VBR CQ 25`；精细默认单遍 `p6 / VBR CQ 22 / spatial-aq`（启用 `--multipass` 时切换 `p7 / multipass qres`）；接近原片大小 `p6 / VBR 目标码率`；画面无损 `-preset p4 -tune lossless`（若本地显卡自检通过）。
 - **Intel QSV（`hevc_qsv`）**：极速轻量 `veryfast / ICQ 26`（不启用 `ExtBRC/MBBRC`，最大化 4K 编码吞吐）；标准 `faster / ICQ 23`、精细 `slow / ICQ 20`、接近原片大小 `slow / VBR 目标码率` 在运行时自检通过时自动启用 `-extbrc 1`（标准/精细同时开启 `-mbbrc 1 -adaptive_i 1 -adaptive_b 1`；不支持无损档，旧驱动自动回退纯 ICQ）。
 - **AMD AMF（`hevc_amf`）**：启用 `-bitdepth 10`，极速轻量 `speed / CQP 28`；标准 `balanced / CQP 25`；精细 `quality / CQP 22`；接近原片大小 `quality / vbr_peak`（不支持无损档）。
-- **Vulkan 全显存零拷贝（`hevc_vulkan`，实验）**：`-profile:v main10 -async_depth 4`，极速轻量 / 标准 / 精细分别使用 `QP 28 / 25 / 22`，接近原片大小或自定义码率使用 `-rc_mode vbr`；全程保持 `AV_PIX_FMT_VULKAN (p010)` 显存直连，并通过 `-bsf:v hevc_metadata=colour_primaries=9:transfer_characteristics=16:matrix_coefficients=9:video_full_range_flag=0` 写入完整 HDR10 VUI 信号标记（不支持无损档，保持手动选用）。
+- **Vulkan 编码** 在支持的片源上可走显存直连。自适应亮度分析、左右对比、降噪和去色带需要软件解码与 CPU 参与。
 - 上述硬件编码器在有损三档均支持通过 `--cq`（14–34）覆盖 CQ/ICQ/CQP/QP 或通过 `--bitrate`（Mbps）覆盖为目标 VBR 码率（保留当前档位的速度预设）。
 
 ### 滤镜衔接、GPU 色彩加速与元数据传播

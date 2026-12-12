@@ -29,7 +29,7 @@ def main():
     if os.name != 'nt':
         raise SystemExit('Build the Windows executable on Windows.')
     release_version = version()
-    run([sys.executable, '-m', 'unittest', 'discover', '-s', 'source', '-p', 'test_conversion.py', '-v'])
+    run([sys.executable, '-m', 'unittest', 'discover', '-s', 'source', '-p', 'test_*.py', '-v'])
     build = ROOT/'build'
     build.mkdir(exist_ok=True)
     stage = ROOT/'dist'/f'SDR2HDR-v{release_version}-Windows'

@@ -30,6 +30,13 @@ def analytical_reference(rgb):
 
 
 class ConversionTests(unittest.TestCase):
+    @staticmethod
+    def destroy_test_window(root):
+        # A later Tk instance can otherwise dispatch callbacks from this one.
+        for callback in root.tk.call("after", "info"):
+            root.after_cancel(callback)
+        root.destroy()
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="hdr-check-")
         self.dir = Path(self.temp.name) / "中文 空格 [测试]"
@@ -679,7 +686,7 @@ class ConversionTests(unittest.TestCase):
             res_vk = core.convert(core.Options(str(source), str(vk_out), quality="fast", encoder="vulkan"))
             self.assertEqual(res_vk["plan"]["encoder"], "vulkan")
             self.assertEqual(res_vk["plan"]["video_codec"], "hevc_vulkan")
-            self.assertTrue(res_vk["plan"]["vulkan_zero_copy"])
+            self.assertEqual(res_vk["plan"]["vulkan_zero_copy"], res_vk["plan"]["vulkan_hwdec"])
             self.assertTrue(all(res_vk["validation"]["checks"].values()))
 
             vk_sized = self.dir / "Vulkan近原片.mkv"
@@ -845,7 +852,7 @@ class ConversionTests(unittest.TestCase):
         mastering_4k, cll_4k, peak_4k = core._dv_static_metadata({"source_max_pq": 3696})
         self.assertEqual(peak_4k, 4000)
         self.assertIn("L(40000000,1)", mastering_4k)
-        self.assertEqual(cll_4k, "4000,1000")
+        self.assertEqual(cll_4k, "4000,0")
 
         # Dual-track Profile 7 detection (DOVI record on secondary enhancement stream).
         dual_p7_info = {
@@ -1063,12 +1070,12 @@ class ConversionTests(unittest.TestCase):
         out_nat = self.dir / "自然风格_标准.mp4"
         res_nat = core.convert(core.Options(str(source), str(out_nat), quality="standard", encoder="auto", hdr_style="natural"))
         self.assertEqual(res_nat["plan"]["hdr_style"], "natural")
-        self.assertEqual(res_nat["plan"]["content_light"], "450,200")
+        self.assertEqual(res_nat["plan"]["content_light"], "450,0")
         self.assertTrue(all(res_nat["validation"]["checks"].values()))
         cll_nat = next(s for s in res_nat["validation"]["first_frame_side_data"]
                        if s.get("side_data_type") == "Content light level metadata")
         self.assertEqual(cll_nat["max_content"], 450)
-        self.assertEqual(cll_nat["max_average"], 200)
+        self.assertEqual(cll_nat["max_average"], 0)
         report_nat = json.loads(out_nat.with_suffix(".hdr.json").read_text(encoding="utf-8"))
         self.assertEqual(report_nat["hdr_style"], "natural")
 
@@ -1081,12 +1088,12 @@ class ConversionTests(unittest.TestCase):
         out_vivid = self.dir / "高对比原版.mp4"
         res_vivid = core.convert(core.Options(str(source), str(out_vivid), quality="fast", encoder="cpu", hdr_style="vivid"))
         self.assertEqual(res_vivid["plan"]["hdr_style"], "vivid")
-        self.assertEqual(res_vivid["plan"]["content_light"], "1000,1000")
+        self.assertEqual(res_vivid["plan"]["content_light"], "1000,0")
         self.assertTrue(all(res_vivid["validation"]["checks"].values()))
         cll_vivid = next(s for s in res_vivid["validation"]["first_frame_side_data"]
                          if s.get("side_data_type") == "Content light level metadata")
         self.assertEqual(cll_vivid["max_content"], 1000)
-        self.assertEqual(cll_vivid["max_average"], 1000)
+        self.assertEqual(cll_vivid["max_average"], 0)
 
         with self.assertRaisesRegex(core.ConversionError, "HDR 风格"):
             core.convert(core.Options(str(source), str(self.dir / "无效风格.mp4"), hdr_style="unknown"))
@@ -1122,7 +1129,7 @@ class ConversionTests(unittest.TestCase):
             v = struct.unpack(f"<{128 * 72}H", raw.stdout[256 * 144 * 2 + 128 * 72 * 2:])[128 * 36 + 64]
             return (y, u, v)
 
-        for style, expected_cll in (("balanced", (1000, 260)), ("natural", (450, 200)), ("vivid", (1000, 1000))):
+        for style, expected_cll in (("balanced", (1000, 0)), ("natural", (450, 0)), ("vivid", (1000, 0))):
             fast_out = self.dir / f"fast_{style}.mp4"
             gpu_out = self.dir / f"gpu_{style}.mp4"
             cpu_out = self.dir / f"cpu_{style}.mp4"
@@ -1236,11 +1243,11 @@ class ConversionTests(unittest.TestCase):
         out_bal = self.dir / "均衡风格_标准.mp4"
         res_bal = core.convert(core.Options(str(source), str(out_bal), quality="standard", encoder="auto", hdr_style="balanced"))
         self.assertEqual(res_bal["plan"]["hdr_style"], "balanced")
-        self.assertEqual(res_bal["plan"]["content_light"], "1000,260")
+        self.assertEqual(res_bal["plan"]["content_light"], "1000,0")
         self.assertTrue(all(res_bal["validation"]["checks"].values()))
         cll_bal = next(s for s in res_bal["validation"]["first_frame_side_data"]
                        if s.get("side_data_type") == "Content light level metadata")
-        self.assertEqual((cll_bal["max_content"], cll_bal["max_average"]), (1000, 260))
+        self.assertEqual((cll_bal["max_content"], cll_bal["max_average"]), (1000, 0))
 
         out_bal_ll = self.dir / "均衡风格_无损.mp4"
         res_bal_ll = core.convert(core.Options(str(source), str(out_bal_ll), quality="lossless", encoder="auto", hdr_style="balanced"))
@@ -1361,7 +1368,7 @@ class ConversionTests(unittest.TestCase):
         import tkinter as tk
 
         root = tk.Tk()
-        self.addCleanup(root.destroy)
+        self.addCleanup(self.destroy_test_window, root)
         root.attributes("-alpha", 0)
         root.tk.call("tk", "scaling", 1.25 * 96 / 72)
         with patch.object(gui_app.App, "detect_encoders_async"):
@@ -1785,7 +1792,7 @@ class ConversionTests(unittest.TestCase):
 
         # 3. GUI collapsible curve/RTX panel state transitions.
         root = tk.Tk()
-        self.addCleanup(root.destroy)
+        self.addCleanup(self.destroy_test_window, root)
         root.attributes("-alpha", 0)
         with patch.object(gui_app.App, "detect_encoders_async"):
             app = gui_app.App(root)
@@ -1881,13 +1888,16 @@ class ConversionTests(unittest.TestCase):
         ])
         self.assertEqual(r.returncode, 0, r.stderr)
 
-        # Mock RTX worker script writes a bare 10-bit HEVC stream without HDR10 metadata (testing our remuxer's metadata injection).
+        # Mock worker converts SDR to PQ before the remuxer adds static metadata.
         mock_worker = self.dir / "mock_rtx.py"
         mock_worker.write_text(
             "import subprocess, sys\n"
             "ff, src, dst = sys.argv[1], sys.argv[2], sys.argv[3]\n"
             "print('Progress: 50.0%', flush=True)\n"
             "r = subprocess.run([ff, '-hide_banner', '-y', '-v', 'error', '-i', src, '-an', '-sn',\n"
+            "    '-vf', 'zscale=pin=bt709:tin=bt709:min=bt709:rin=limited:p=bt709:t=linear:m=gbr:r=full:npl=203,format=gbrpf32le,'\n"
+            "    'zscale=pin=bt709:tin=linear:min=gbr:rin=full:p=bt2020:t=smpte2084:m=bt2020nc:r=limited:npl=203',\n"
+            "    '-x265-params', 'colorprim=bt2020:transfer=smpte2084:colormatrix=bt2020nc:range=limited',\n"
             "    '-c:v', 'libx265', '-preset', 'ultrafast', '-profile:v', 'main10', '-pix_fmt', 'yuv420p10le', dst])\n"
             "print('Progress: 100.0%', flush=True)\n"
             "raise SystemExit(r.returncode)\n",
@@ -1916,6 +1926,7 @@ class ConversionTests(unittest.TestCase):
         cll_rtx = next(s for s in res["validation"]["first_frame_side_data"]
                        if s.get("side_data_type") == "Content light level metadata")
         self.assertEqual(cll_rtx["max_content"], 1200)
+        self.assertEqual(cll_rtx["max_average"], 1200)  # MKV container-only CLL requires two non-zero fields.
         probed_rtx = core.probe(out_mkv)
         self.assertEqual(len([s for s in probed_rtx["streams"] if s["codec_type"] == "audio"]), 1)
         self.assertEqual(len([s for s in probed_rtx["streams"] if s["codec_type"] == "subtitle"]), 1)
@@ -2025,7 +2036,7 @@ class ConversionTests(unittest.TestCase):
 
         # 2. GUI drop routing (folder -> queue, single file on top -> input, single file on queue -> queue) + rate control UI.
         root = tk.Tk()
-        self.addCleanup(root.destroy)
+        self.addCleanup(self.destroy_test_window, root)
         root.attributes("-alpha", 0)
         with patch.object(gui_app.App, "detect_encoders_async"), patch.object(gui_app.App, "set_input") as mock_set_input:
             app = gui_app.App(root)

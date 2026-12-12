@@ -61,6 +61,7 @@ ENCODER_LABELS = {
 
 STYLE_LABELS = {
     "影院均衡高光（推荐电影·1000 nit）": "balanced",
+    "自适应高光（1000 nit）": "adaptive",
     "柔和暗室保护（450 nit）": "natural",
     "高对比风格（原版·动漫）": "vivid",
     "NVIDIA RTX AI HDR（外置引擎）": "rtx_hdr",
@@ -99,6 +100,7 @@ AUDIO_EFFECT_LABELS = {
 
 STYLE_SHORT = {
     "balanced": "影院1000nit",
+    "adaptive": "自适应1000nit",
     "natural": "柔和450nit",
     "vivid": "高对比",
     "rtx_hdr": "RTX AI",
@@ -114,6 +116,7 @@ QUALITY_SHORT = {
 
 STYLE_CURVE_DEFAULTS = {
     "balanced": (BALANCED_GAMMA, BALANCED_BASE_NITS, BALANCED_PEAK_NITS),
+    "adaptive": (BALANCED_GAMMA, BALANCED_BASE_NITS, BALANCED_PEAK_NITS),
     "natural": (NATURAL_GAMMA, NATURAL_BASE_NITS, NATURAL_PEAK_NITS),
 }
 
@@ -143,6 +146,8 @@ class QueueTask:
     audio_effect: str = "original"
     multipass: bool = False
     background_mode: bool = False
+    denoise: bool = False
+    deband: bool = False
     custom_cq: int | None = None
     target_bitrate_mbps: float | None = None
     curve_gamma: float | None = None
@@ -159,6 +164,7 @@ class QueueTask:
     status_text: str = "等待中"
     error_message: str = ""
     result_output: str = ""
+    report_path: str = ""
 
 
 def format_queue_task_summary(output: str, hdr_style: str, quality: str, resolution: str,
@@ -169,15 +175,16 @@ def format_queue_task_summary(output: str, hdr_style: str, quality: str, resolut
                               curve_peak_nits: float | None = None,
                               rtx_max_luminance: int = 1000,
                               custom_cq: int | None = None,
-                              target_bitrate_mbps: float | None = None) -> str:
+                              target_bitrate_mbps: float | None = None,
+                              denoise: bool = False, deband: bool = False) -> str:
     """Build a compact human-readable parameter summary for a queued task row."""
     ext = Path(output).suffix.lstrip(".").upper() or "MP4"
     res_tag = {"original": "原尺寸", "1440": "2K", "2160": "4K"}.get(resolution, resolution)
     if hdr_style == "rtx_hdr":
         style_tag = f"RTX AI({int(rtx_max_luminance)}nit)"
-    elif hdr_style in ("balanced", "natural") and any(v is not None for v in (curve_gamma, curve_base_nits, curve_peak_nits)):
+    elif hdr_style in STYLE_CURVE_DEFAULTS and any(v is not None for v in (curve_gamma, curve_base_nits, curve_peak_nits)):
         cp = resolve_curve_params(hdr_style, curve_gamma, curve_base_nits, curve_peak_nits)
-        prefix = "影院" if hdr_style == "balanced" else "柔和"
+        prefix = {"balanced": "影院", "natural": "柔和", "adaptive": "自适应"}[hdr_style]
         style_tag = f"{prefix}{cp['peak_int']}nit(G{cp['gamma']:.2f})" if cp["customized"] else STYLE_SHORT[hdr_style]
     else:
         style_tag = STYLE_SHORT.get(hdr_style, hdr_style)
@@ -188,6 +195,10 @@ def format_queue_task_summary(output: str, hdr_style: str, quality: str, resolut
         elif custom_cq is not None:
             q_tag = f"{q_tag}(CQ{int(custom_cq)})"
     parts = [ext, res_tag, style_tag, q_tag]
+    if denoise:
+        parts.append("轻度降噪")
+    if deband:
+        parts.append("去色带")
     if audio_effect == "surround":
         parts.append("环绕音效")
     elif audio_streams is not None:
@@ -199,13 +210,18 @@ def format_queue_task_summary(output: str, hdr_style: str, quality: str, resolut
 
 def next_unique_output_path(source: Path, suffix: str, reserved: set[str] | None = None) -> str:
     """Generate a non-overwriting output path avoiding both existing files and queued targets."""
-    reserved_norm = {os.path.normcase(os.path.abspath(p)) for p in (reserved or set())}
     ext = Path(suffix).suffix or ".mp4"
     stem_suffix = suffix[:-len(ext)] if suffix.lower().endswith(ext.lower()) else suffix
-    dest = source.with_name(source.stem + stem_suffix + ext)
+    return available_destination(source.with_name(source.stem + stem_suffix + ext), reserved)
+
+
+def available_destination(requested: Path, reserved: set[str] | None = None) -> str:
+    """Resolve collisions beside the chosen output, including a user-selected destination."""
+    reserved_norm = {os.path.normcase(os.path.abspath(p)) for p in (reserved or set())}
+    dest = requested
     count = 2
     while dest.exists() or os.path.normcase(os.path.abspath(str(dest))) in reserved_norm:
-        dest = source.with_name(f"{source.stem}{stem_suffix}_{count}{ext}")
+        dest = requested.with_name(f"{requested.stem}_{count}{requested.suffix}")
         count += 1
     return str(dest)
 
@@ -341,6 +357,10 @@ class App:
         self._last_preview_duration = 30.0
         self._current_is_preview = False
         self.last_output = ""
+        self.last_report = ""
+        self._can_keep_partial = False
+        self._queue_output_base = None
+        self._queue_output_suggestion = None
 
         self.task_queue: list[QueueTask] = []
 
@@ -365,6 +385,8 @@ class App:
         self.power_action = tk.StringVar(value="无动作")
         self.multipass = tk.BooleanVar(value=False)
         self.background_mode = tk.BooleanVar(value=False)
+        self.denoise = tk.BooleanVar(value=False)
+        self.deband = tk.BooleanVar(value=False)
         self.rate_control_mode = tk.StringVar(value="跟随档位预设")
         self.custom_cq_var = tk.IntVar(value=25)
         self.custom_cq_text = tk.StringVar(value="25（越大越小）")
@@ -618,7 +640,7 @@ class App:
         self.advanced_card = ttk.Frame(self.advanced_border, style="Panel.TFrame", padding=(12, 7, 12, 7))
         self.advanced_card.pack(fill="x")
 
-        # Mode A: Curve 3-slider panel (balanced / natural)
+        # Mode A: adjustable SDR curves.
         self.curve_panel = ttk.Frame(self.advanced_card, style="Panel.TFrame")
         curve_hdr = ttk.Frame(self.curve_panel, style="Panel.TFrame")
         curve_hdr.pack(fill="x", pady=(0, 5))
@@ -628,7 +650,7 @@ class App:
         self.reset_curve_btn.pack(side="right", padx=(8, 0))
         ttk.Label(
             curve_hdr,
-            text="曲线微调（保持零凹陷单调，留默认即可直出；往左暗部更亮 / 往右黑位更沉）",
+            text="曲线微调（调低 Gamma 可提亮暗部，降低峰值可减弱亮部反差）",
             style="PanelBold.TLabel",
         ).pack(side="left", fill="x", expand=True)
 
@@ -667,7 +689,7 @@ class App:
         self.vivid_panel = ttk.Frame(self.advanced_card, style="Panel.TFrame")
         ttk.Label(
             self.vivid_panel,
-            text="高对比风格采用原版固定对数曲线，暂不支持曲线滑块微调；如需微调暗部或峰值亮度，请切换“影院均衡高光”或“柔和暗室保护”。",
+            text="高对比风格使用固定曲线。可切换到影院均衡、自适应或柔和暗室，调整暗部和高光。",
             style="PanelSub.TLabel",
         ).pack(anchor="w")
 
@@ -755,12 +777,22 @@ class App:
         self.adv_footer.pack(fill="x", pady=(5, 0))
         self.bg_mode_check = ttk.Checkbutton(
             self.adv_footer,
-            text="后台低占用模式（限制解码与滤镜 ≤4 线程，边转码边使用电脑更流畅；关闭则满速）",
+            text="后台低占用（解码与滤镜 ≤4 线程）",
             variable=self.background_mode,
             style="Panel.TCheckbutton",
-            command=self._on_background_mode_changed,
+            command=self._on_processing_changed,
         )
         self.bg_mode_check.pack(side="left")
+        self.denoise_check = ttk.Checkbutton(
+            self.adv_footer, text="轻度降噪", variable=self.denoise,
+            style="Panel.TCheckbutton", command=self._on_processing_changed,
+        )
+        self.deband_check = ttk.Checkbutton(
+            self.adv_footer, text="去色带", variable=self.deband,
+            style="Panel.TCheckbutton", command=self._on_processing_changed,
+        )
+        for control in (self.denoise_check, self.deband_check):
+            control.pack(side="left", padx=(16, 0))
 
         self.advanced_controls = [
             self.reset_curve_btn, self.gamma_scale, self.base_scale, self.peak_scale,
@@ -768,7 +800,7 @@ class App:
             self.rtx_gray_scale, self.rtx_contrast_scale, self.rtx_sat_scale,
             self.rate_mode_combo, self.custom_cq_scale, self.target_bitrate_entry,
             *self.bitrate_pill_buttons,
-            self.bg_mode_check,
+            self.bg_mode_check, self.denoise_check, self.deband_check,
         ]
         self.controls += self.advanced_controls
 
@@ -874,15 +906,19 @@ class App:
         tree.pack(side="left", fill="both", expand=True)
         tree_sb.pack(side="right", fill="y")
         self.queue_tree = tree
+        tree.bind("<Double-1>", self._show_task_details)
+        tree.bind("<Return>", self._show_task_details)
 
         # Footer
         bottom_row = ttk.Frame(box)
         bottom_row.pack(fill="x", pady=(2, 0))
         self.open_button = ttk.Button(bottom_row, text="打开导出文件夹", command=self.open_folder)
         self.open_button.pack(side="left")
+        self.report_button = ttk.Button(bottom_row, text="查看转换记录", command=self.open_report, state="disabled")
+        self.report_button.pack(side="left", padx=(8, 0))
         footer_lbl = ttk.Label(
             bottom_row,
-            text="同封装默认导出（MKV→MKV / MP4→MP4）；本工具全程离线处理，不会自动上传或发布。",
+            text="双击任务查看详情。视频仅在本机处理。",
             style="Sub.TLabel",
         )
         footer_lbl.pack(side="left", padx=(12, 0))
@@ -1043,6 +1079,9 @@ class App:
         if self.tracks_source_path is not None and cur != self.tracks_source_path:
             # User manually edited/pasted a different path: invalidate stale track selections immediately.
             self.tracks_source_path = None
+            self.input_kind = "sdr"
+            self.input_dv = None
+            self.info.set("导出前将重新识别原片格式。")
             self.input_info = None
             self.input_duration = 0.0
             self.audio_tracks_meta = []
@@ -1052,6 +1091,9 @@ class App:
             self.track_summary.set("路径已手动修改，将默认保留全部兼容音轨与内嵌字幕")
             if hasattr(self, "tracks_button"):
                 self.tracks_button.configure(state="disabled")
+                self.start_button.configure(text="导出完整 HDR")
+                self.set_busy(self.running)
+                self.update_encoding_note()
 
     def _apply_wrap_for_width(self, vw: int, pad_x: int) -> bool:
         wrap = max(460, vw - 2 * pad_x - 16)
@@ -1216,6 +1258,9 @@ class App:
             None if abs(p - def_p) < 1e-6 else p,
         )
 
+    def _sdr_filters_enabled(self) -> bool:
+        return self.input_kind == "sdr" and STYLE_LABELS[self.hdr_style.get()] != "rtx_hdr"
+
     def _current_rate_control_overrides(self, strict: bool = False) -> tuple[int | None, float | None]:
         quality_key = QUALITY_LABELS[self.quality.get()]
         if quality_key not in ("fast", "standard", "fine"):
@@ -1300,6 +1345,7 @@ class App:
         has_custom = (
             any(v is not None for v in (g_ov, b_ov, p_ov, cq_ov, bps_ov))
             or bool(self.background_mode.get())
+            or (self._sdr_filters_enabled() and (self.denoise.get() or self.deband.get()))
         )
         style_key = STYLE_LABELS[self.hdr_style.get()]
         if style_key == "rtx_hdr":
@@ -1323,7 +1369,7 @@ class App:
         status_tag = "已自定义" if cp["customized"] else "预设默认"
         self.curve_summary_text.set(
             f"当前参数（{status_tag}）：Gamma {cp['gamma']:.2f} · 漫反射基准 {cp['base_nits']:.0f} nit · "
-            f"峰值 {cp['peak_int']} nit · 自动写入 MaxCLL/MaxFALL = {cp['content_light'].replace(',', '/')}"
+            f"峰值 {cp['peak_int']} nit · MaxFALL 未测量（0）"
         )
         self._update_advanced_toggle_text()
 
@@ -1418,7 +1464,7 @@ class App:
         self.rtx_saturation_text.set("100")
         self.update_encoding_note()
 
-    def _on_background_mode_changed(self):
+    def _on_processing_changed(self):
         self._update_advanced_toggle_text()
         self.update_encoding_note()
 
@@ -1445,7 +1491,7 @@ class App:
                       self.rate_control_div, self.rate_control_row, self.adv_footer):
             panel.pack_forget()
         style_key = STYLE_LABELS[self.hdr_style.get()]
-        if style_key in ("balanced", "natural"):
+        if style_key in STYLE_CURVE_DEFAULTS:
             self.curve_panel.pack(fill="x")
             self.rate_control_div.pack(fill="x", pady=(6, 5))
             self.rate_control_row.pack(fill="x")
@@ -1642,6 +1688,9 @@ class App:
                     )
                 else:
                     notes.append("影院均衡高光：Gamma 2.2 通透暗部（纯黑 0 nit）+ 无凹陷云层雪地高光层次 + 等色度肤色保护，峰值直达 1000 nit。")
+            elif style_key == "adaptive":
+                params = resolve_curve_params(style_key, *self._current_curve_overrides())
+                notes.append(f"自适应高光：结合局部和全画面亮度调节高光，抑制肤色斑驳，峰值上限 {params['peak_int']} nit。")
             elif style_key == "natural":
                 g_ov, b_ov, p_ov = self._current_curve_overrides()
                 cp = resolve_curve_params("natural", g_ov, b_ov, p_ov)
@@ -1652,6 +1701,7 @@ class App:
                 else:
                     notes.append("柔和暗室保护：BT.1886 (Gamma 2.4) 全黑暗室基准与 450 nits 峰值，适合全黑环境观影与保守高光控制。")
             elif style_key == "rtx_hdr":
+                notes.append("RTX 外置引擎无法中途保留片段，取消将丢弃本次进度。")
                 if self.rtx_hdr_info is not None and not self.rtx_hdr_info.get("available"):
                     notes.append("NVIDIA RTX AI HDR 尚未配置：请点击上方“配置指引…”将 RTXVideoProcessor.exe 与 nvngx_truehdr.dll 放入 bin 目录。")
                 else:
@@ -1682,7 +1732,7 @@ class App:
             elif cq_ov is not None:
                 notes.append(f"自定义质量值已启用：CQ/ICQ/CQP/CRF = {cq_ov}（数值越大体积越小）。")
             elif not is_rtx_sdr and enc_key == "vulkan":
-                notes.append("Vulkan 全显存零拷贝（实验）：解码 → GPU 着色器 → hevc_vulkan 全程驻留显存，免 PCIe 回读（需显卡驱动支持 Vulkan Video 10-bit 编码）。")
+                notes.append("Vulkan 编码（实验）：符合条件时使用显存零拷贝。自适应高光、降噪、去色带和左右对比需要软件解码。")
             elif not is_rtx_sdr and self.multipass.get() and enc_key in ("auto", "nvenc"):
                 notes.append("NVENC 双遍分析已启用：码率分配更精细，耗时约增加 30%～80%。")
         if not is_rtx_sdr and self.background_mode.get():
@@ -1850,19 +1900,18 @@ class App:
         dlg.transient(self.root)
         dlg.grab_set()
         w = int(round(600 * self.dpi_scale))
-        h = int(round(360 * self.dpi_scale))
-        x = self.root.winfo_rootx() + max(20, (self.root.winfo_width() - w) // 2)
-        y = self.root.winfo_rooty() + max(20, (self.root.winfo_height() - h) // 2)
-        dlg.geometry(f"{w}x{h}+{x}+{y}")
-        dlg.minsize(int(round(480 * self.dpi_scale)), int(round(320 * self.dpi_scale)))
-
         card = ttk.Frame(dlg, style="Card.TFrame", padding=(20, 16, 20, 16))
         card.pack(fill="both", expand=True)
+        btns = ttk.Frame(card)
+        btns.pack(fill="x", side="bottom")
 
         ttk.Label(card, text="选择要试转的视频片段（默认从视频正中截取）", style="Section.TLabel").pack(anchor="w")
+        name = Path(source).name
+        if len(name) > 48:
+            name = f"{name[:24]}…{name[-20:]}"
         dur_text = (
-            f"当前视频：{Path(source).name}  ·  总时长 {format_duration_clock(total_dur)}（{total_dur:.1f} 秒）"
-            if total_dur > 0 else f"当前视频：{Path(source).name}  ·  总时长未提供"
+            f"当前视频：{name}  ·  总时长 {format_duration_clock(total_dur)}（{total_dur:.1f} 秒）"
+            if total_dur > 0 else f"当前视频：{name}  ·  总时长未提供"
         )
         ttk.Label(card, text=dur_text, style="Sub.TLabel", wraplength=w - 50).pack(anchor="w", pady=(4, 12))
 
@@ -1954,8 +2003,19 @@ class App:
 
         ttk.Label(card, textvariable=range_summary, style="Percent.TLabel", wraplength=w - 50).pack(anchor="w", pady=(6, 12))
 
-        btns = ttk.Frame(card)
-        btns.pack(fill="x", side="bottom")
+        compare = tk.BooleanVar(value=False)
+        if self._sdr_filters_enabled() and QUALITY_LABELS[self.quality.get()] != "lossless":
+            ttk.Checkbutton(
+                card, text="左右对比（左原片 / 右 HDR）", variable=compare,
+            ).pack(anchor="w")
+            ttk.Label(card, text="左侧以 240 nit 为白位，左右等比缩小。仅此次试转生效。", style="Sub.TLabel").pack(
+                anchor="w", pady=(2, 10)
+            )
+        elif self.input_kind in ("hdr10", "dv_strip"):
+            ttk.Label(
+                card, text="为精确截取，试转将用 CPU 无损编码 HDR10 画面，可能耗时且占用较多空间。完整导出仍直接复制画面。",
+                style="Sub.TLabel", wraplength=w - 50,
+            ).pack(anchor="w", pady=(0, 10))
         chosen = [None]
 
         def confirm():
@@ -1977,15 +2037,27 @@ class App:
         ttk.Button(btns, text="开始试转", style="Main.TButton", command=confirm).pack(side="right", padx=(0, 8))
         dlg.bind("<Return>", lambda _e: confirm())
         dlg.bind("<Escape>", lambda _e: dlg.destroy())
+        dlg.update_idletasks()
+        w = min(max(w, dlg.winfo_reqwidth()), self.root.winfo_screenwidth() - 40)
+        h = min(dlg.winfo_reqheight() + 8, self.root.winfo_screenheight() - 80)
+        x = self.root.winfo_rootx() + max(0, (self.root.winfo_width() - w) // 2)
+        y = self.root.winfo_rooty() + max(0, (self.root.winfo_height() - h) // 2)
+        dlg.minsize(w, h)
+        dlg.geometry(f"{w}x{h}+{x}+{y}")
         dlg.wait_window()
 
         if chosen[0] is not None:
             st, du = chosen[0]
-            self.start(preview=True, preview_start=st, preview_duration=du)
+            self.start(preview=True, preview_start=st, preview_duration=du, compare_preview=compare.get())
 
     def set_input(self, path):
         self.tracks_source_path = None
         self.input.set(path)
+        self.input_kind = "sdr"
+        self.input_dv = None
+        self.start_button.configure(text="导出完整 HDR")
+        self.set_busy(self.running)
+        self.update_encoding_note()
         source = Path(path)
         default_ext = ".mkv" if source.suffix.lower() == ".mkv" else ".mp4"
         initial_output = self._next_output_path(source, f"_HDR{default_ext}")
@@ -2100,7 +2172,7 @@ class App:
                 choice = messagebox.askyesnocancel(
                     "MP4 封装兼容提示",
                     compat["warning_message"]
-                    + "\n\n• 点击「是」：自动改存为 .mkv（无损直拷原音轨与字幕，推荐）"
+                    + "\n\n• 点击「是」：自动改存为 .mkv（mov_text 字幕转为 SRT，样式可能变化）"
                     + "\n• 点击「否」：仍按 .mp4 导出"
                     + "\n• 点击「取消」：返回修改设置",
                 )
@@ -2108,11 +2180,7 @@ class App:
                     return None
                 if choice is True:
                     mkv_dest = Path(output).with_suffix(".mkv")
-                    reserved = {os.path.normcase(os.path.abspath(p)) for p in self._reserved_queue_outputs()}
-                    if mkv_dest.exists() or os.path.normcase(os.path.abspath(str(mkv_dest))) in reserved:
-                        suffix = "_HDR10.mkv" if self.input_kind in ("dv_strip", "dv_reencode") else "_HDR.mkv"
-                        mkv_dest = Path(self._next_output_path(Path(source), suffix))
-                    output = str(mkv_dest)
+                    output = available_destination(mkv_dest, self._reserved_queue_outputs())
                     self.output.set(output)
 
         try:
@@ -2131,6 +2199,8 @@ class App:
             audio_effect=audio_effect,
             multipass=bool(self.multipass.get()),
             background_mode=bool(self.background_mode.get()),
+            denoise=self._sdr_filters_enabled() and self.denoise.get(),
+            deband=self._sdr_filters_enabled() and self.deband.get(),
             custom_cq=custom_cq,
             target_bitrate_mbps=target_bitrate_mbps,
             curve_gamma=g_ov,
@@ -2155,11 +2225,12 @@ class App:
             messagebox.showinfo("找不到视频", "原始视频文件不存在，请重新选择。")
             return
         output_path = Path(cfg["output"])
-        reserved = {os.path.normcase(os.path.abspath(p)) for p in self._reserved_queue_outputs()}
-        if output_path.exists() or os.path.normcase(os.path.abspath(str(output_path))) in reserved:
-            ext = output_path.suffix if output_path.suffix.lower() in (".mp4", ".mkv") else (".mkv" if source_path.suffix.lower() == ".mkv" else ".mp4")
-            cfg["output"] = self._next_output_path(source_path, f"_HDR{ext}")
-            self.output.set(cfg["output"])
+        if output_path.suffix.lower() not in (".mp4", ".mkv"):
+            messagebox.showinfo("导出格式", "导出文件请使用 .mp4 或 .mkv 后缀。")
+            return
+        if output_path != self._queue_output_suggestion:
+            self._queue_output_base = output_path
+        cfg["output"] = available_destination(output_path, self._reserved_queue_outputs())
 
         task = QueueTask(
             task_id=uuid.uuid4().hex[:10],
@@ -2172,6 +2243,8 @@ class App:
             audio_effect=cfg["audio_effect"],
             multipass=cfg["multipass"],
             background_mode=cfg["background_mode"],
+            denoise=cfg["denoise"],
+            deband=cfg["deband"],
             custom_cq=cfg["custom_cq"],
             target_bitrate_mbps=cfg["target_bitrate_mbps"],
             curve_gamma=cfg["curve_gamma"],
@@ -2192,13 +2265,15 @@ class App:
                 rtx_max_luminance=cfg["rtx_max_luminance"],
                 custom_cq=cfg["custom_cq"],
                 target_bitrate_mbps=cfg["target_bitrate_mbps"],
+                denoise=cfg["denoise"], deband=cfg["deband"],
             ),
         )
         self.task_queue.append(task)
         self.refresh_queue_ui()
         # Advance output box suggestion so adding again won't collide.
-        ext = Path(cfg["output"]).suffix or ".mp4"
-        self.output.set(self._next_output_path(source_path, f"_HDR{ext}"))
+        suggestion = available_destination(self._queue_output_base, self._reserved_queue_outputs())
+        self._queue_output_suggestion = Path(suggestion)
+        self.output.set(suggestion)
         self.status.set(f"已加入任务列表：{source_path.name}（共 {len(self._pending_tasks())} 项等待执行）。")
 
     def _append_files_to_queue(self, files: list[Path | str]) -> int:
@@ -2214,6 +2289,8 @@ class App:
         audio_effect = AUDIO_EFFECT_LABELS[self.audio_effect.get()]
         multipass = bool(self.multipass.get())
         background_mode = bool(self.background_mode.get())
+        denoise = self._sdr_filters_enabled() and self.denoise.get()
+        deband = self._sdr_filters_enabled() and self.deband.get()
         g_ov, b_ov, p_ov = self._current_curve_overrides()
         rtx_lum = int(self.rtx_max_luminance.get())
         rtx_gray = int(self.rtx_middle_gray.get())
@@ -2238,6 +2315,7 @@ class App:
                 audio_effect=audio_effect,
                 multipass=multipass,
                 background_mode=background_mode,
+                denoise=denoise, deband=deband,
                 custom_cq=custom_cq,
                 target_bitrate_mbps=target_bitrate_mbps,
                 curve_gamma=g_ov,
@@ -2254,6 +2332,7 @@ class App:
                     curve_gamma=g_ov, curve_base_nits=b_ov, curve_peak_nits=p_ov,
                     rtx_max_luminance=rtx_lum,
                     custom_cq=custom_cq, target_bitrate_mbps=target_bitrate_mbps,
+                    denoise=denoise, deband=deband,
                 ),
             )
             self.task_queue.append(task)
@@ -2287,7 +2366,7 @@ class App:
             self.queue_tree.delete(item)
         for idx, task in enumerate(self.task_queue, 1):
             src_name = Path(task.source).name
-            out_name = Path(task.output).name
+            out_name = Path(task.result_output or task.output).name
             file_col = f"{src_name}  →  {out_name}"
             self.queue_tree.insert("", "end", iid=task.task_id, values=(idx, file_col, task.summary, task.status_text))
         if selected_id and self.queue_tree.exists(selected_id):
@@ -2323,6 +2402,18 @@ class App:
                         vals[3] = status_text
                         self.queue_tree.item(task_id, values=vals)
                 break
+
+    def _show_task_details(self, event):
+        task_id = self.queue_tree.identify_row(event.y) if event.keysym != "Return" else self.queue_tree.focus()
+        task = next((item for item in self.task_queue if item.task_id == task_id), None)
+        if task is None:
+            return
+        lines = [task.status_text, task.summary, f"原片：{task.source}", f"导出：{task.result_output or task.output}"]
+        if task.report_path:
+            lines.append(f"转换记录：{task.report_path}")
+        if task.error_message:
+            lines.append(task.error_message[:1200])
+        messagebox.showinfo("任务详情", "\n\n".join(lines), parent=self.root)
 
     def move_selected_task(self, delta: int):
         if self.running:
@@ -2365,6 +2456,11 @@ class App:
     def _prepare_opts_for_source(self, opts: Options) -> Options:
         inspected = inspect_input(Path(opts.source))
         kind = inspected["kind"]
+        rtx = kind == "sdr" and opts.hdr_style == "rtx_hdr"
+        if kind != "sdr" or rtx:
+            opts.denoise = opts.deband = False
+            if opts.compare_preview:
+                raise ConversionError("左右对比仅支持内置 HDR 风格的 SDR 试转。")
         if kind == "hdr10":
             opts.copy_hdr_video = True
             opts.resolution = "original"
@@ -2380,10 +2476,15 @@ class App:
         else:
             opts.copy_hdr_video = False
             opts.dv_mode = "auto"
+        self.queue.put(dict(stage="pipeline", can_keep_partial=not rtx))
         return opts
 
     def _begin_run_state(self, is_queue: bool, is_preview: bool):
         self.running = True
+        self._can_keep_partial = False
+        self.last_output = ""
+        self.last_report = ""
+        self.report_button.configure(state="disabled")
         self.queue_running = is_queue
         self._current_is_preview = is_preview
         self.paused = False
@@ -2401,7 +2502,8 @@ class App:
         self.detail.set("转换速度取决于视频尺寸与所选显卡/处理器；原片保持不变。")
         self.set_busy(True)
 
-    def start(self, preview=False, preview_start: float = 0.0, preview_duration: float | None = None):
+    def start(self, preview=False, preview_start: float = 0.0, preview_duration: float | None = None,
+              compare_preview: bool = False):
         if self.running:
             return
         cfg = self._collect_current_config()
@@ -2417,13 +2519,9 @@ class App:
             ext = p.suffix if p.suffix.lower() in (".mp4", ".mkv") else ".mp4"
             st_tag = format_duration_clock(start_sec).replace(":", "m") + "s"
             du_tag = f"{int(round(dur_sec))}s"
-            tag = f"_试转_{st_tag}_{du_tag}"
+            tag = f"_左右对比_{st_tag}_{du_tag}" if compare_preview else f"_试转_{st_tag}_{du_tag}"
             candidate = p.with_name(f"{p.stem}{tag}{ext}")
-            n = 2
-            while candidate.exists():
-                candidate = p.with_name(f"{p.stem}{tag}_{n}{ext}")
-                n += 1
-            output = str(candidate)
+            output = available_destination(candidate, self._reserved_queue_outputs())
 
         opts = Options(
             cfg["source"], output,
@@ -2431,6 +2529,9 @@ class App:
             quality=cfg["quality"],
             start=start_sec,
             duration=dur_sec,
+            compare_preview=preview and compare_preview,
+            denoise=cfg["denoise"],
+            deband=cfg["deband"],
             audio_effect=cfg["audio_effect"],
             encoder=cfg["encoder"],
             hdr_style=cfg["hdr_style"],
@@ -2494,6 +2595,8 @@ class App:
                     hdr_style=task.hdr_style,
                     multipass=task.multipass,
                     background_mode=task.background_mode,
+                    denoise=task.denoise,
+                    deband=task.deband,
                     custom_cq=task.custom_cq,
                     target_bitrate_mbps=task.target_bitrate_mbps,
                     curve_gamma=task.curve_gamma,
@@ -2553,13 +2656,16 @@ class App:
         for b in self.queue_edit_buttons:
             b.configure(state="disabled" if busy else "normal")
         self.stop_button.configure(state="normal" if busy else "disabled")
-        self.save_partial_button.configure(state="normal" if busy else "disabled")
+        self._update_keep_partial_button()
         self.pause_button.configure(
             text="继续" if (busy and self.paused) else "暂停",
             style="Paused.TButton" if (busy and self.paused) else "TButton",
             state="normal" if busy else "disabled",
         )
         if not busy:
+            if not self._sdr_filters_enabled():
+                self.denoise_check.configure(state="disabled")
+                self.deband_check.configure(state="disabled")
             if self.input_kind in ("hdr10", "dv_strip"):
                 self.resolution_combo.configure(state="disabled")
                 self.quality_combo.configure(state="disabled")
@@ -2615,8 +2721,12 @@ class App:
         self.save_partial_button.configure(state="disabled")
         self.status.set("正在取消并清理未完成的视频…")
 
+    def _update_keep_partial_button(self):
+        enabled = self.running and self._can_keep_partial and not self.cancel.is_set() and not self.keep_partial.is_set()
+        self.save_partial_button.configure(state="normal" if enabled else "disabled")
+
     def stop_and_keep(self):
-        if not self.running:
+        if not self.running or not self._can_keep_partial or self.cancel.is_set():
             return
         self.paused = False
         self.pause_event.clear()
@@ -2626,6 +2736,8 @@ class App:
         self.status.set("正在正常封包并保存已转换的视频片段（请勿强行关闭）…")
 
     def _maybe_schedule_power_action(self):
+        if self.cancel.is_set() or self.keep_partial.is_set():
+            return
         action = POWER_LABELS.get(self.power_action.get(), "none")
         if action == "none":
             return
@@ -2788,7 +2900,14 @@ class App:
                         rtx_part = "；RTX AI：已就绪" if (self.rtx_hdr_info or {}).get("available") else ""
                         self.encoder_status.set(enc_part + gpu_part + dv_part + rtx_part + "。")
                         self.update_encoding_note()
+                elif stage == "pipeline":
+                    self._can_keep_partial = p["can_keep_partial"]
+                    self._update_keep_partial_button()
+                    if not self._can_keep_partial:
+                        self.detail.set("RTX 外置引擎无法中途保留片段，取消将丢弃本次进度。")
                 elif stage == "queue_task_start":
+                    self._can_keep_partial = False
+                    self._update_keep_partial_button()
                     self._active_task_id = p["task_id"]
                     self._active_queue_pos = (p["index"], p["total_count"])
                     self.job_started = time.monotonic()
@@ -2805,16 +2924,28 @@ class App:
                 elif stage == "queue_task_done":
                     tid = p["task_id"]
                     res = p["result"]
-                    self.last_output = res["output"]
+                    self._remember_output(res)
+                    for task in self.task_queue:
+                        if task.task_id == tid:
+                            task.result_output = self.last_output
+                            task.report_path = self.last_report
+                            task.error_message = res.get("report_warning") or ""
+                            break
                     if res.get("partial"):
                         self._update_queue_row_status(tid, "partial", "已保留片段")
                     elif res.get("skipped_lossless_verify"):
                         self._update_queue_row_status(tid, "done", "已完成(跳过校验)")
+                    elif res.get("report_warning"):
+                        self._update_queue_row_status(tid, "done", "完成（无记录）")
                     else:
                         self._update_queue_row_status(tid, "done", "已完成")
                     self.refresh_queue_ui()
                 elif stage == "queue_task_cancelled":
                     self._update_queue_row_status(p["task_id"], "cancelled", "已取消")
+                    for task in self.task_queue:
+                        if task.task_id == p["task_id"]:
+                            task.error_message = p.get("message", "")
+                            break
                     self.refresh_queue_ui()
                 elif stage == "queue_task_error":
                     self._update_queue_row_status(p["task_id"], "failed", "失败")
@@ -2904,7 +3035,7 @@ class App:
                         self.progress.set(100.0)
                         self.percent_text.set("100.0%")
                         self.status.set(f"任务列表执行完成：成功 {succ} 项" + (f"，失败 {fail} 项。" if fail else "。"))
-                        if succ > 0:
+                        if succ > 0 and not fail and not part:
                             self._maybe_schedule_power_action()
                     if self.last_output:
                         self.detail.set("最近导出：" + self.last_output)
@@ -2926,7 +3057,7 @@ class App:
                     self._last_clock_tick = -1
                     self.set_busy(False)
                     if stage == "finished":
-                        self.last_output = p["result"]["output"]
+                        self._remember_output(p["result"])
                         encoder_label = p["result"].get("plan", {}).get("encoder_label")
                         is_partial = bool(p["result"].get("partial"))
                         skipped_verify = bool(p["result"].get("skipped_lossless_verify"))
@@ -2951,7 +3082,10 @@ class App:
                                 f"目标 {size['target_bytes'] / 1048576:.1f} MiB · "
                                 f"实际 {size['actual_bytes'] / 1048576:.1f} MiB（{size['ratio']:.0%}）  ·  "
                             )
-                        self.detail.set(elapsed_prefix + self.last_output)
+                        detail = elapsed_prefix + self.last_output
+                        if p["result"].get("report_warning"):
+                            detail += "\n" + p["result"]["report_warning"]
+                        self.detail.set(detail)
                         if not was_preview and not is_partial:
                             self._maybe_schedule_power_action()
                     else:
@@ -2984,8 +3118,23 @@ class App:
                         self.detail.set(f"已用 {format_duration_clock(live_elapsed)}  ·  正在封包保存已转换片段…")
         self.root.after(120, self.poll)
 
+    def _remember_output(self, result):
+        self.last_output = result["output"]
+        self.last_report = result.get("report_path") or ""
+        self.report_button.configure(state="normal" if self.last_report else "disabled")
+
+    def open_report(self):
+        if self.last_report and Path(self.last_report).is_file():
+            try:
+                os.startfile(self.last_report)
+            except OSError as exc:
+                messagebox.showerror("无法打开转换记录", f"{self.last_report}\n{exc}", parent=self.root)
+        else:
+            self.report_button.configure(state="disabled")
+            messagebox.showinfo("转换记录", "找不到本次转换记录，文件可能已移动。", parent=self.root)
+
     def open_folder(self):
-        path = Path(getattr(self, "last_output", self.output.get()))
+        path = Path(self.last_output or self.output.get())
         if path.parent.is_dir():
             os.startfile(str(path.parent))
 
