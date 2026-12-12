@@ -1,5 +1,6 @@
 """Exercise the desktop controls without starting hardware detection or power actions."""
 from contextlib import ExitStack
+import os
 from pathlib import Path
 import tempfile
 import tkinter as tk
@@ -8,6 +9,89 @@ import unittest
 from unittest.mock import patch
 
 import app
+
+
+class LayoutTransitionTests(unittest.TestCase):
+    """Run the real geometry callbacks, including resizes delivered during a reflow."""
+
+    def setUp(self):
+        self.root = tk.Tk()
+        self.root.attributes("-alpha", 0)
+        self.root.tk.call("tk", "scaling", 120 / 72)
+        self.addCleanup(self.destroy_window)
+        # unittest's "-s source" points at a real directory, which looks like
+        # a folder dropped on the executable if passed through to the GUI.
+        with patch.object(app.App, "detect_encoders_async"), patch.object(app.sys, "argv", ["app.py"]):
+            self.ui = app.App(self.root)
+        self.root.geometry("1225x1100+32+30")
+        self.root.update()
+
+    def destroy_window(self):
+        for callback in self.root.tk.call("after", "info"):
+            self.root.after_cancel(callback)
+        self.root.destroy()
+
+    def assert_settled(self):
+        self.root.update()
+        ui = self.ui
+        width = ui.viewport.winfo_width()
+        height = max(ui.viewport.winfo_height(), ui.box.winfo_reqheight())
+        self.assertEqual((ui.box.winfo_width(), ui.box.winfo_height()), (width, height))
+        self.assertEqual(ui.viewport.cget("scrollregion"), f"0 0 {width} {height}")
+        self.assertIsNone(ui._resize_after_id)
+        self.assertTrue(ui.open_button.winfo_ismapped())
+        self.assertEqual(bool(ui.advanced_border.winfo_ismapped()), ui.advanced_expanded)
+        if ui.advanced_expanded:
+            for slider in (ui.gamma_scale, ui.base_scale, ui.peak_scale):
+                self.assertTrue(slider.winfo_ismapped())
+                self.assertGreater(slider.winfo_width(), 40)
+
+    def test_drawer_scrollbar_and_manual_resize(self):
+        ui = self.ui
+        ui.toggle_advanced_panel(True)
+        self.assert_settled()
+        for height in (1100, 1050, 1100, 1050):
+            self.root.geometry(f"1225x{height}")
+            self.assert_settled()
+            # The scrollbar takes 15 px on the original 125% Windows setup.
+            # Its appearance must not take 1225px across a font-size threshold.
+            self.assertEqual(ui._applied_scale, 1.0)
+        before = self.root.geometry()
+        ui.toggle_advanced_panel(False)
+        self.assert_settled()
+        self.assertEqual(self.root.geometry(), before)
+
+    def test_resize_while_measuring_is_not_lost(self):
+        ui = self.ui
+        ui.toggle_advanced_panel(True)
+        self.assert_settled()
+        self.root.after_idle(lambda: self.root.geometry("1100x800"))
+        ui.sync_layout()
+        self.assert_settled()
+        self.assertEqual(self.root.winfo_width(), 1100)
+
+    @unittest.skipUnless(os.name == "nt", "Windows window placement")
+    def test_zoomed_and_normal_fullscreen_round_trips(self):
+        ui = self.ui
+        ui.toggle_advanced_panel(True)
+        self.assert_settled()
+        normal = self.root.geometry()
+        ui.curve_gamma.set(2.15)
+        for state in ("normal", "zoomed"):
+            self.root.state(state)
+            self.assert_settled()
+            original = self.root.winfo_width(), self.root.winfo_height()
+            ui.toggle_fullscreen()
+            self.assert_settled()
+            ui.exit_fullscreen()
+            self.assert_settled()
+            self.assertEqual((self.root.winfo_width(), self.root.winfo_height()), original)
+            self.assertEqual(self.root.state(), state)
+            self.assertEqual(ui.curve_gamma.get(), 2.15)
+            self.assertEqual(ui._drop_hwnd, app.ctypes.windll.user32.GetParent(self.root.winfo_id()))
+        self.root.state("normal")
+        self.assert_settled()
+        self.assertEqual(self.root.geometry(), normal)
 
 
 class DesktopFlowTests(unittest.TestCase):

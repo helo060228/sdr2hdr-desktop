@@ -4,7 +4,7 @@
 
 ![SDR2HDR Desktop 界面](assets/app.png)
 
-**v1.8.0** 新增「自适应高光」。在「自定义试转」勾选「左右对比」，可以在同一个 HDR10 片段里查看原片参考和转换效果。[下载 Windows 版](https://github.com/helo060228/sdr2hdr-desktop/releases/latest) · [版本说明](docs/release-notes.md)
+**v1.8.1** 修复了展开曲线微调、切换全屏和还原窗口时的界面错位与抖动。[下载 Windows 版](https://github.com/helo060228/sdr2hdr-desktop/releases/latest) · [版本说明](docs/release-notes.md)
 
 ## 功能
 

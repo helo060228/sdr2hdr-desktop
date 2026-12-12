@@ -1,5 +1,6 @@
 """Small local desktop front end. All video processing stays on the computer."""
 import concurrent.futures
+from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
 import dataclasses
@@ -322,6 +323,15 @@ def compute_proportional_scale(vw: int, vh: int, dpi_scale: float,
     )
 
 
+class _WindowPlacement(ctypes.Structure):
+    """Win32 restore bounds lost when Tk recreates a maximized fullscreen window."""
+    _fields_ = [
+        ("length", wintypes.UINT), ("flags", wintypes.UINT), ("showCmd", wintypes.UINT),
+        ("minPosition", wintypes.POINT), ("maxPosition", wintypes.POINT),
+        ("normalPosition", wintypes.RECT),
+    ]
+
+
 class App:
     def __init__(self, root):
         self.root = root
@@ -368,6 +378,8 @@ class App:
         self._applied_scale = None
         self._syncing = False
         self._fullscreen = False
+        self._saved_placement = None
+        self._pre_drawer_height = None
         self._last_wrap = 0
         self._last_box_size = None
         self._resize_after_id = None
@@ -943,6 +955,9 @@ class App:
 
         box.bind("<Configure>", self._schedule_sync_layout)
         viewport.bind("<Configure>", self._schedule_sync_layout)
+        self.advanced_card.bind("<Configure>", self._schedule_sync_layout)
+        if os.name == "nt":
+            self.root.bind("<Destroy>", self._on_root_destroy, add="+")
         self.sync_layout()
         self._install_win32_drop_target()
 
@@ -1023,7 +1038,6 @@ class App:
                 self._drop_hwnd = hwnd
                 self._drop_wndproc_cb = cb
                 self._drop_old_wndproc = old_proc
-                self.root.bind("<Destroy>", self._on_root_destroy, add="+")
         except Exception:
             self._drop_hwnd = None
 
@@ -1167,82 +1181,124 @@ class App:
             self.queue_toolbar.grid_configure(row=0, column=1, columnspan=1, sticky="e", pady=0)
 
     def _schedule_sync_layout(self, _event=None):
-        if self._syncing:
+        if self._syncing or self._resize_after_id is not None:
             return
-        if self._resize_after_id is not None:
-            try:
-                self.root.after_cancel(self._resize_after_id)
-            except tk.TclError:
-                pass
-        self._resize_after_id = self.root.after(20, self.sync_layout)
+        self._resize_after_id = self.root.after_idle(self._run_scheduled_layout)
+
+    def _run_scheduled_layout(self):
+        self._resize_after_id = None
+        self.sync_layout()
+
+    @contextmanager
+    def _batch_layout_paint(self):
+        # Tk sends many separate resize/paint messages for the sliders, labels
+        # and queue. Keep the last complete frame on screen until they settle.
+        hwnd = wintypes.HWND(self.box.winfo_id()) if os.name == "nt" else None
+        if not hwnd or not ctypes.windll.user32.IsWindowVisible(hwnd):
+            yield
+            return
+        user32 = ctypes.windll.user32
+        wm_setredraw = 0x000B
+        user32.SendMessageW(hwnd, wm_setredraw, 0, 0)
+        try:
+            yield
+            self.box.update_idletasks()
+        finally:
+            user32.SendMessageW(hwnd, wm_setredraw, 1, 0)
+            # RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME
+            user32.RedrawWindow(hwnd, None, None, 0x0485)
 
     def toggle_fullscreen(self, _event=None):
+        # On Windows Tk replaces the native wrapper HWND for each transition.
+        # Keep Explorer drops on the new handle and preserve the unzoomed bounds.
+        if os.name == "nt" and not self._fullscreen and self.root.state() == "zoomed":
+            placement = _WindowPlacement()
+            placement.length = ctypes.sizeof(placement)
+            user32 = ctypes.windll.user32
+            hwnd = user32.GetParent(self.root.winfo_id())
+            if user32.GetWindowPlacement(hwnd, ctypes.byref(placement)):
+                self._saved_placement = placement
+        self._uninstall_win32_drop_target()
         self._fullscreen = not self._fullscreen
         self.root.attributes("-fullscreen", self._fullscreen)
-        self.root.after(30, self.sync_layout)
+        if not self._fullscreen and self._saved_placement is not None:
+            user32 = ctypes.windll.user32
+            hwnd = user32.GetParent(self.root.winfo_id())
+            user32.SetWindowPlacement(hwnd, ctypes.byref(self._saved_placement))
+            self._saved_placement = None
+        self._install_win32_drop_target()
+        self._schedule_sync_layout()
 
     def exit_fullscreen(self, _event=None):
         if self._fullscreen:
-            self._fullscreen = False
-            self.root.attributes("-fullscreen", False)
-            self.root.after(30, self.sync_layout)
+            self.toggle_fullscreen()
 
     def sync_layout(self, _event=None):
-        self._resize_after_id = None
         if self._syncing:
             return
+        if self._resize_after_id is not None:
+            self.root.after_cancel(self._resize_after_id)
+            self._resize_after_id = None
+        width, height = self.root.winfo_width(), self.root.winfo_height()
+        vw, vh = self.viewport.winfo_width(), self.viewport.winfo_height()
+        if vw <= 1 or vh <= 1:
+            return
+        # Scrollbar width must never participate in the font scale. Allow
+        # space for the expanded controls before scaling up large windows.
+        base_h = min(820.0, max(720.0, height / self.dpi_scale))
+        metrics = compute_proportional_scale(width, height, self.dpi_scale, base_h=base_h)
         self._syncing = True
         try:
-            vw = self.viewport.winfo_width()
-            vh = self.viewport.winfo_height()
-            if vw <= 1 or vh <= 1:
-                return
-            metrics = compute_proportional_scale(vw, vh, self.dpi_scale)
-            changed = self._apply_proportional_metrics(metrics)
-            if self._apply_wrap_for_width(vw, metrics["pad_x"]):
-                changed = True
-            self.viewport.itemconfigure(self._window_id, width=vw)
-            if changed:
-                self.box.update_idletasks()
-            req_h = self.box.winfo_reqheight()
-            # Auto-fit guard: if scaled content overflows viewport height when scale > 1.0, gently step down scale so fullscreen never overflows.
-            if req_h > vh + 2 and metrics["scale"] > 1.0:
-                ratio = max(0.95, metrics["scale"] * (vh / max(1, req_h)) * 0.97)
-                adjusted_base_h = (vh / self.dpi_scale) / max(1.0, ratio)
-                metrics = compute_proportional_scale(vw, vh, self.dpi_scale, base_h=max(720.0, adjusted_base_h))
-                self._apply_proportional_metrics(metrics)
-                self._apply_wrap_for_width(vw, metrics["pad_x"])
-                self.box.update_idletasks()
-                req_h = self.box.winfo_reqheight()
-
-            target_h = max(vh, req_h)
-            box_size = (vw, target_h)
-            if box_size != self._last_box_size:
-                self.viewport.coords(self._window_id, 0, 0)
-                self.viewport.itemconfigure(self._window_id, width=vw, height=target_h)
-                self._last_box_size = box_size
-
-            # Keep column proportions balanced across window widths.
-            idx_w = max(40, int(round(44 * metrics["scale"] * self.dpi_scale)))
-            state_w = max(120, int(round(145 * metrics["scale"] * self.dpi_scale)))
-            rem_w = max(320, vw - 2 * metrics["pad_x"] - idx_w - state_w - 28)
-            self.queue_tree.column("idx", width=idx_w)
-            self.queue_tree.column("file", width=int(rem_w * 0.52))
-            self.queue_tree.column("params", width=int(rem_w * 0.48))
-            self.queue_tree.column("state", width=state_w)
-
-            self.viewport.configure(scrollregion=(0, 0, max(1, vw), target_h))
-            need_scroll = vh > 1 and req_h > vh + 2
-            if need_scroll != self._scrollbar_visible:
-                if need_scroll:
-                    self.scrollbar.pack(side="right", fill="y", before=self.viewport)
-                    self._scrollbar_visible = True
-                else:
-                    self.scrollbar.pack_forget()
-                    self.viewport.yview_moveto(0.0)
-                    self._scrollbar_visible = False
+            if self._applied_scale != metrics["scale"]:
+                with self._batch_layout_paint():
+                    self._layout_viewport(vw, vh, metrics)
+            else:
+                self._layout_viewport(vw, vh, metrics)
         finally:
             self._syncing = False
+            if ((vw, vh) != (self.viewport.winfo_width(), self.viewport.winfo_height())
+                    or (width, height) != (self.root.winfo_width(), self.root.winfo_height())):
+                self._last_box_size = None
+                self._schedule_sync_layout()
+
+    def _layout_viewport(self, vw, vh, metrics):
+        self._apply_proportional_metrics(metrics)
+        self._apply_wrap_for_width(vw, metrics["pad_x"])
+        if self._last_box_size is None or self._last_box_size[0] != vw:
+            self.viewport.itemconfigure(self._window_id, width=vw)
+        self.box.update_idletasks()
+        # Configure can arrive while Tk is measuring the text and toolbar.
+        # Never commit a size from the old fullscreen or maximized window.
+        if (vw, vh) != (self.viewport.winfo_width(), self.viewport.winfo_height()):
+            return
+
+        req_h = self.box.winfo_reqheight()
+        target_h = max(vh, req_h)
+        box_size = (vw, target_h)
+        if box_size != self._last_box_size:
+            self.viewport.coords(self._window_id, 0, 0)
+            self.viewport.itemconfigure(self._window_id, width=vw, height=target_h)
+            self._last_box_size = box_size
+
+        # Keep column proportions balanced across window widths.
+        idx_w = max(40, int(round(44 * metrics["scale"] * self.dpi_scale)))
+        state_w = max(120, int(round(145 * metrics["scale"] * self.dpi_scale)))
+        rem_w = max(320, vw - 2 * metrics["pad_x"] - idx_w - state_w - 28)
+        self.queue_tree.column("idx", width=idx_w)
+        self.queue_tree.column("file", width=int(rem_w * 0.52))
+        self.queue_tree.column("params", width=int(rem_w * 0.48))
+        self.queue_tree.column("state", width=state_w)
+
+        self.viewport.configure(scrollregion=(0, 0, max(1, vw), target_h))
+        need_scroll = vh > 1 and req_h > vh + 2
+        if need_scroll != self._scrollbar_visible:
+            if need_scroll:
+                self.scrollbar.pack(side="right", fill="y", before=self.viewport)
+                self._scrollbar_visible = True
+            else:
+                self.scrollbar.pack_forget()
+                self.viewport.yview_moveto(0.0)
+                self._scrollbar_visible = False
 
     def _current_curve_overrides(self) -> tuple[float | None, float | None, float | None]:
         style_key = STYLE_LABELS[self.hdr_style.get()]
@@ -1511,39 +1567,42 @@ class App:
 
     def _fit_window_height_for_drawer(self, expanding: bool):
         if self._fullscreen or self.root.state() == "zoomed":
+            if not expanding:
+                self._pre_drawer_height = None
             return
         self.box.update_idletasks()
         cur_w = self.root.winfo_width()
         cur_h = self.root.winfo_height()
         if cur_w <= 1 or cur_h <= 1:
             return
-        screen_h = self.root.winfo_screenheight()
-        max_h = max(560, screen_h - 80)
+        max_h = max(cur_h, self.root.winfo_screenheight() - max(0, self.root.winfo_rooty()) - 80)
         if expanding:
-            if not getattr(self, "_pre_drawer_height", None):
-                self._pre_drawer_height = cur_h
-            req_h = self.box.winfo_reqheight() + int(round(36 * self.dpi_scale))
-            if req_h > cur_h:
-                self.root.geometry(f"{cur_w}x{min(req_h, max_h)}")
-        elif hasattr(self, "_pre_drawer_height") and self._pre_drawer_height:
-            target_h = max(self.box.winfo_reqheight() + int(round(8 * self.dpi_scale)), self._pre_drawer_height)
+            target_h = min(max_h, self.box.winfo_reqheight() + int(round(12 * self.dpi_scale)))
+            if target_h > cur_h:
+                self._pre_drawer_height = (cur_h, target_h)
+                self.root.geometry(f"{cur_w}x{target_h}")
+        elif self._pre_drawer_height:
+            previous, expanded = self._pre_drawer_height
             self._pre_drawer_height = None
-            self.root.geometry(f"{cur_w}x{min(target_h, max_h)}")
+            if cur_h == expanded:
+                self.root.geometry(f"{cur_w}x{previous}")
 
     def toggle_advanced_panel(self, force: bool | None = None):
         target = (not self.advanced_expanded) if force is None else bool(force)
         if target == self.advanced_expanded:
             return
-        self.advanced_expanded = target
-        if target:
-            self._sync_advanced_subpanel()
-            self.advanced_border.pack(fill="x", pady=(2, 6), after=self.track_row)
-        else:
-            self.advanced_border.pack_forget()
-        self._update_advanced_toggle_text()
-        self._fit_window_height_for_drawer(target)
-        self._last_box_size = None
-        self.root.after(10, self.sync_layout)
+        with self._batch_layout_paint():
+            self.advanced_expanded = target
+            self.queue_tree.configure(height=1 if target else 3)
+            if target:
+                self._sync_advanced_subpanel()
+                self.advanced_border.pack(fill="x", pady=(2, 6), after=self.track_row)
+            else:
+                self.advanced_border.pack_forget()
+            self._update_advanced_toggle_text()
+            self._fit_window_height_for_drawer(target)
+            self._last_box_size = None
+            self._schedule_sync_layout()
 
     def _on_style_selected(self):
         style_key = STYLE_LABELS[self.hdr_style.get()]

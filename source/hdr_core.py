@@ -34,7 +34,7 @@ from typing import Callable
 
 import adaptive
 
-VERSION = "1.8.0"
+VERSION = "1.8.1"
 SUPPORTED_OUTPUT_CONTAINERS = (".mp4", ".mkv")
 SUPPORTED_VIDEO_EXTENSIONS = frozenset({
     ".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".ts", ".m2ts", ".flv", ".wmv", ".mpg", ".mpeg",
