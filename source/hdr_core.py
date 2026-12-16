@@ -34,7 +34,7 @@ from typing import Callable
 
 import adaptive
 
-VERSION = "1.8.1"
+VERSION = "1.8.2"
 SUPPORTED_OUTPUT_CONTAINERS = (".mp4", ".mkv")
 SUPPORTED_VIDEO_EXTENSIONS = frozenset({
     ".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".ts", ".m2ts", ".flv", ".wmv", ".mpg", ".mpeg",
@@ -74,7 +74,8 @@ NATURAL_BOOST_NITS = 260.0
 NATURAL_PEAK_NITS = 450.0
 NATURAL_LUT_SIZE = 49
 STYLE_LUT_NAMES = {"balanced": "balanced.cube", "natural": "natural.cube", "vivid": "tone.cube"}
-STYLE_SHADER_NAMES = {"balanced": "balanced.hook", "natural": "natural.hook", "vivid": "vivid.hook"}
+STYLE_SHADER_NAMES = {"balanced": "balanced.hook", "natural": "natural.hook", "vivid": "vivid.hook",
+                      "adaptive": "adaptive.hook"}
 for _branch in adaptive.BRANCHES:
     STYLE_LUT_NAMES[_branch] = _branch + ".cube"
     STYLE_SHADER_NAMES[_branch] = _branch + ".hook"
@@ -141,7 +142,7 @@ ENCODER_SPECS = {
     },
     "vulkan": {
         "codec": "hevc_vulkan",
-        "label": "Vulkan 全显存零拷贝编码 (实验)",
+        "label": "Vulkan 编码（实验）",
         "short_label": "Vulkan HEVC",
         "hardware": True,
         "supports_lossless": False,
@@ -1261,13 +1262,14 @@ def filter_chain(p: dict, width: int, height: int, lut_name="tone.cube", style="
 
 
 def write_colorimetric_shader(path: Path, style: str, primaries: str = "bt709",
-                              curve_params: dict | None = None):
-    """Write a self-contained MAIN-stage GLSL shader for balanced or natural HDR10."""
+                              curve_params: dict | None = None, matrix: str = "bt709"):
+    """Write the selected GLSL mapping and any low-resolution guide passes."""
     params = curve_params if curve_params is not None else resolve_curve_params(style)
     m = PRIMARY_TO_BT2020.get(primaries, M_BT709_TO_BT2020)
     yr, yg, yb = Y_BT2020
     span = 1.0 - params["knee"]
-    if style in adaptive.BRANCHES:
+    fused = style == "adaptive"
+    if fused or style in adaptive.BRANCHES:
         mapping = adaptive.shader_mapping(params, style)
     else:
         mapping = (
@@ -1275,9 +1277,25 @@ def write_colorimetric_shader(path: Path, style: str, primaries: str = "bt709",
             f"((y >= 1.0) ? {params['peak_nits']:.6f} : "
             f"({params['base_nits']:.6f} * y + {params['boost_nits']:.6f} * pow((y - {params['knee']:.6f}) / {span:.6f}, {params['power']:.6f})));\n"
         )
+    guide = adaptive.guide_shader(matrix) if fused else ""
+    binding = "//!BIND HDRMIX\n" if fused else ""
+    if fused:
+        # Share linearization and gamut conversion, then mix in PQ as on the CPU.
+        output = (
+            "    vec2 gains = min(tn / y, vec2(maxGain));\n"
+            "    vec3 pq = mix(encodePQ(b20 * gains.x), encodePQ(b20 * gains.y), HDRMIX_tex(HDRMIX_pos).r);\n"
+        )
+    else:
+        output = "    vec3 pq = encodePQ(b20 * min(tn / y, maxGain));\n"
     shader = (
+        f"{guide}"
         "//!HOOK MAIN\n"
         "//!BIND HOOKED\n"
+        f"{binding}"
+        "vec3 encodePQ(vec3 nits) {\n"
+        f"    vec3 x = pow(max(nits, vec3(0.0)) * 0.0001, vec3({M1:.13f}));\n"
+        f"    return pow(({C1:.10f} + {C2:.10f} * x) / (1.0 + {C3:.10f} * x), vec3({M2:.10f}));\n"
+        "}\n"
         "vec4 hook() {\n"
         "    vec4 c = HOOKED_texOff(0);\n"
         f"    vec3 lin = pow(clamp(c.rgb, 0.0, 1.0), vec3({params['gamma']:.4f}));\n"
@@ -1289,11 +1307,8 @@ def write_colorimetric_shader(path: Path, style: str, primaries: str = "bt709",
         f"    float y = dot(b20, vec3({yr:.4f}, {yg:.4f}, {yb:.4f}));\n"
         "    if (y <= 1e-9) return vec4(0.0, 0.0, 0.0, c.a);\n"
         f"{mapping}"
-        "    vec3 nits = b20 * (tn / y);\n"
-        "    float pk = max(nits.r, max(nits.g, nits.b));\n"
-        f"    if (pk > {params['peak_nits']:.6f}) nits *= ({params['peak_nits']:.6f} / pk);\n"
-        f"    vec3 x = pow(max(nits, vec3(0.0)) * 0.0001, vec3({M1:.13f}));\n"
-        f"    vec3 pq = pow(({C1:.10f} + {C2:.10f} * x) / (1.0 + {C3:.10f} * x), vec3({M2:.10f}));\n"
+        f"    float maxGain = {params['peak_nits']:.6f} / max(b20.r, max(b20.g, b20.b));\n"
+        f"{output}"
         "    return vec4(pq, c.a);\n"
         "}\n"
     )
@@ -1341,7 +1356,9 @@ def gpu_sdr_filter_chain(p: dict, width: int, height: int, shader_name: str, sty
         raise ValueError("Unexpected shader filename")
     resizing = bool(p.get("width") and p.get("height") and (width != p["width"] or height != p["height"]))
     scalers = "" if resizing else "upscaler=bilinear:downscaler=bilinear:"
-    prefix = ([] if use_hwdec else [
+    # A hardware frame can carry unspecified tags. Apply the same source
+    # interpretation as software decoding without downloading its pixels.
+    prefix = ([] if use_hwdec and not p.get("guessed") else [
         f"setparams=range={p['range']}:color_primaries={p['primaries']}:color_trc={p['transfer']}:colorspace={p['matrix']}"
     ])
     return ",".join([
@@ -1401,10 +1418,10 @@ class Options:
 
 
 def _sdr_filters(opts: Options, p: dict, width: int, height: int, *, gpu=False, fast=False,
-                 hwdec=False, vulkan=False, hardware=False) -> str:
+                 hwdec=False, vulkan=False, hardware=False, adaptive_gpu=False) -> str:
     """Build a single-input graph shared by the encoder and lossless verification."""
     side_width = width // 2 if opts.compare_preview else width
-    mix = opts.hdr_style == "adaptive"
+    mix = opts.hdr_style == "adaptive" and not (gpu and adaptive_gpu)
     split = mix or opts.compare_preview
 
     def mapped(style: str) -> str:
@@ -1856,7 +1873,7 @@ def _hardware_encoder_args(encoder_key: str, quality: str, multipass: bool = Fal
         )
     if encoder_key == "vulkan":
         if quality == "lossless":
-            raise ConversionError("Vulkan 零拷贝编码不支持 10-bit HEVC 无损模式，画面无损档请改用“自动”或“CPU 软件编码”。")
+            raise ConversionError("Vulkan 编码不支持 10-bit HEVC 无损模式，画面无损档请改用“自动”或“CPU 软件编码”。")
         default_qp = {"fast": 28, "standard": 25, "fine": 22}[quality]
         qp = str(custom_cq if custom_cq is not None else default_qp)
         return (
@@ -1966,6 +1983,32 @@ def detect_dv_tools(force: bool = False) -> dict:
     return dict(result)
 
 
+def _probe_adaptive_shader(ffmpeg: str, folder: Path, source: dict) -> bool:
+    """Some drivers accept a multi-pass hook but silently skip its saved textures."""
+    hook = STYLE_SHADER_NAMES["adaptive"]
+    write_colorimetric_shader(folder / hook, "adaptive")
+    graph = gpu_sdr_filter_chain(source, 320, 180, hook, "adaptive", pix_fmt="yuv420p10le")
+    # Two identical white pixels with different surroundings must map differently.
+    pattern = ("color=black:s=320x180:r=1:d=2,"
+               "drawbox=x=154:y=84:w=12:h=12:c=white:t=fill,"
+               "drawbox=x=0:y=0:w=iw:h=ih:c=white:t=fill:enable='eq(n,1)'")
+    try:
+        out = folder / "adaptive.yuv"
+        probe_result = capture([
+            ffmpeg, "-nostdin", "-v", "error", "-f", "lavfi", "-i", pattern,
+            "-vf", graph + ",crop=2:2:160:90", "-pix_fmt", "yuv420p10le",
+            "-f", "rawvideo", str(out),
+        ], timeout=15, cwd=folder)
+        if probe_result.returncode or out.stat().st_size != 24:
+            return False
+        data = out.read_bytes()
+        spot = int.from_bytes(data[:2], "little")
+        field = int.from_bytes(data[12:14], "little")
+        return 710 <= spot <= 730 and 610 <= field <= 630
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
 def detect_gpu_filter(force: bool = False) -> dict:
     """Probe Vulkan/libplacebo custom GLSL shader and Vulkan hardware decode capabilities."""
     ffmpeg_path = find_tool("ffmpeg")
@@ -1974,6 +2017,7 @@ def detect_gpu_filter(force: bool = False) -> dict:
             return dict(_GPU_FILTER_CACHE[ffmpeg_path])
     filters = _compiled_filters(ffmpeg_path)
     shader_ok = False
+    adaptive_ok = False
     hwdec_ok = False
     reason = ""
     if "libplacebo" not in filters:
@@ -1983,19 +2027,21 @@ def detect_gpu_filter(force: bool = False) -> dict:
             tmp_path = Path(tmp)
             write_natural_shader(tmp_path / "natural.hook", "bt709")
             p_probe = dict(primaries="bt709", transfer="bt709", matrix="bt709", range="limited")
-            try:
-                r = capture([
-                    ffmpeg_path, "-hide_banner", "-nostdin", "-y", "-v", "error", "-f", "lavfi",
-                    "-i", "color=c=gray:s=64x64:r=25:d=0.04",
-                    "-vf", gpu_sdr_filter_chain(p_probe, 64, 64, "natural.hook", "natural", use_hwdec=False, pix_fmt="p010le"),
-                    "-f", "null", "-",
-                ], timeout=15, cwd=tmp_path)
-                if r.returncode == 0:
-                    shader_ok = True
-                else:
-                    reason = "libplacebo GPU 着色器初始化失败，将使用 CPU 浮点滤镜"
-            except (subprocess.TimeoutExpired, OSError):
-                reason = "libplacebo GPU 着色器自检超时，将使用 CPU 浮点滤镜"
+            adaptive_ok = _probe_adaptive_shader(ffmpeg_path, tmp_path, p_probe)
+            shader_ok = adaptive_ok
+            if not shader_ok:
+                try:
+                    r = capture([
+                        ffmpeg_path, "-hide_banner", "-nostdin", "-y", "-v", "error", "-f", "lavfi",
+                        "-i", "color=c=gray:s=64x64:r=25:d=0.04",
+                        "-vf", gpu_sdr_filter_chain(p_probe, 64, 64, "natural.hook", "natural"),
+                        "-f", "null", "-",
+                    ], timeout=15, cwd=tmp_path)
+                    shader_ok = r.returncode == 0
+                    if not shader_ok:
+                        reason = "libplacebo GPU 着色器初始化失败，将使用 CPU 浮点滤镜"
+                except (subprocess.TimeoutExpired, OSError):
+                    reason = "libplacebo GPU 着色器自检超时，将使用 CPU 浮点滤镜"
 
             if shader_ok:
                 compiled_enc = _compiled_video_encoders(ffmpeg_path)
@@ -2023,6 +2069,7 @@ def detect_gpu_filter(force: bool = False) -> dict:
                         hwdec_ok = False
     result = dict(
         libplacebo_shader=shader_ok,
+        adaptive_shader=adaptive_ok,
         vulkan_hwdec=hwdec_ok,
         reason=reason,
     )
@@ -2323,6 +2370,7 @@ def build_command(opts: Options, info: dict, destination: Path,
         encoder_label = ENCODER_SPECS[encoder_key]["label"]
 
     use_gpu_filter = False
+    adaptive_gpu = False
     use_fast_hw_filter = False
     use_vulkan_hwdec = False
     if video_operation == "sdr_to_hdr" and is_hw and not lossless_video:
@@ -2345,7 +2393,9 @@ def build_command(opts: Options, info: dict, destination: Path,
                         p["range"] == "limited"
                         and p["transfer"] in ("bt709", "smpte170m", "bt2020-10", "bt2020-12")
                     )
-                    needs_host = opts.compare_preview or opts.denoise or opts.deband or opts.hdr_style == "adaptive"
+                    adaptive_gpu = opts.hdr_style == "adaptive" and bool(gpu_caps.get("adaptive_shader"))
+                    needs_host = (opts.compare_preview or opts.denoise or opts.deband or p.get("rotation")
+                                  or (opts.hdr_style == "adaptive" and not adaptive_gpu))
                     use_vulkan_hwdec = bool(gpu_caps.get("vulkan_hwdec") and hwdec_codec_ok and hwdec_color_ok
                                             and not needs_host)
                     if is_vulkan_enc:
@@ -2355,6 +2405,8 @@ def build_command(opts: Options, info: dict, destination: Path,
                         )
                     else:
                         pipeline_note = "Vulkan 硬解 + libplacebo GPU 色彩管线" if use_vulkan_hwdec else "libplacebo GPU 色彩管线"
+                    if opts.hdr_style == "adaptive" and not adaptive_gpu:
+                        pipeline_note += "（多阶段着色器自检未通过，使用兼容模式混合）"
                     encoder_note = f"{encoder_note}（{pipeline_note}）" if encoder_note else f"已启用 {pipeline_note}"
         if opts.gpu_filter == "simd" or (opts.gpu_filter == "auto" and not use_gpu_filter):
             use_fast_hw_filter = True
@@ -2492,7 +2544,8 @@ def build_command(opts: Options, info: dict, destination: Path,
                       if lossless_video else dv_filter_chain(w, h, pix_fmt="p010le", fast_lossy=True, resizing=dv_resizing))
         else:
             vf = _sdr_filters(opts, p, w, h, gpu=use_gpu_filter, fast=use_fast_hw_filter,
-                              hwdec=use_vulkan_hwdec, vulkan=is_vulkan_enc, hardware=True)
+                              hwdec=use_vulkan_hwdec, vulkan=is_vulkan_enc, hardware=True,
+                              adaptive_gpu=adaptive_gpu)
         args += [
             "-vf", vf,
             *enc_args,
@@ -2602,6 +2655,7 @@ def build_command(opts: Options, info: dict, destination: Path,
                       encoder_label=encoder_label,
                       hardware_accelerated=is_hw,
                       gpu_filter=use_gpu_filter,
+                      adaptive_gpu=adaptive_gpu,
                       fast_hw_filter=use_fast_hw_filter,
                       vulkan_hwdec=use_vulkan_hwdec,
                       vulkan_zero_copy=bool(is_vulkan_enc and use_vulkan_hwdec),
@@ -3394,7 +3448,10 @@ def convert(opts: Options, callback: Callable[[dict], None] | None = None,
         if plan["video_operation"] == "sdr_to_hdr":
             style_key = plan.get("hdr_style")
             curve_params = plan.get("curve_params")
-            if style_key == "adaptive":
+            if plan["adaptive_gpu"]:
+                write_colorimetric_shader(cache_path / STYLE_SHADER_NAMES["adaptive"], "adaptive",
+                                          plan["source"]["primaries"], curve_params, plan["source"]["matrix"])
+            elif style_key == "adaptive":
                 for branch in adaptive.BRANCHES:
                     if plan["gpu_filter"]:
                         write_colorimetric_shader(cache_path / STYLE_SHADER_NAMES[branch], branch,
@@ -3614,7 +3671,12 @@ def convert(opts: Options, callback: Callable[[dict], None] | None = None,
                 cp = plan["curve_params"]
                 algorithm_desc = (f"Adaptive HDR, gamma {cp['gamma']:.2f}, base {cp['base_nits']:g} nits, "
                                   f"peak {cp['peak_nits']:g} nits")
-                mapping = "libplacebo GLSL" if plan["gpu_filter"] else "49^3 tetrahedral LUT"
+                if plan["adaptive_gpu"]:
+                    mapping = "libplacebo GPU luminance guide and fused PQ mapping"
+                elif plan["gpu_filter"]:
+                    mapping = "dual GLSL filters and host merge"
+                else:
+                    mapping = "49^3 tetrahedral LUT"
                 method_desc = f"{mapping}, local and frame luma guided PQ mix with warm-color protection"
                 video_enc_desc = f"{plan['video_codec']} ({plan['quality_control']})"
                 mastering_desc = f"BT.2020 / D65 / {max(1000, cp['peak_int'])} nits mastering container"

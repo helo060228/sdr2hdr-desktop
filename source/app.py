@@ -56,7 +56,7 @@ ENCODER_LABELS = {
     "NVIDIA 显卡 (NVENC)": "nvenc",
     "Intel 显卡 (QSV)": "qsv",
     "AMD 显卡 (AMF)": "amf",
-    "Vulkan 全显存零拷贝 (实验)": "vulkan",
+    "Vulkan 编码（实验）": "vulkan",
     "CPU 软件编码 (x265)": "cpu",
 }
 
@@ -227,6 +227,25 @@ def available_destination(requested: Path, reserved: set[str] | None = None) -> 
     return str(dest)
 
 
+def format_video_path(plan: dict) -> str:
+    """Describe the selected video path, independently of the available hardware."""
+    encoder = plan.get("encoder")
+    adaptive = plan.get("hdr_style") == "adaptive"
+    if encoder != "vulkan" and not adaptive:
+        return ""
+    if adaptive:
+        processing = "GPU 自适应高光" if plan.get("adaptive_gpu") else "自适应高光"
+    elif plan.get("video_operation") == "dv_reencode":
+        processing = "GPU 杜比视界还原"
+    else:
+        processing = "GPU 色彩转换" if plan.get("gpu_filter") else "CPU 色彩转换"
+    if plan.get("vulkan_zero_copy"):
+        return f"GPU 解码 → {processing} → Vulkan 编码（全程零拷贝）"
+    decoder = "GPU 解码" if plan.get("vulkan_hwdec") else "软件解码"
+    label = "Vulkan 编码" if encoder == "vulkan" else plan.get("encoder_label", "编码")
+    return f"{decoder} → {processing} → {label}"
+
+
 def format_progress_detail(seconds: float, total: float, speed: str = "",
                            elapsed: float | None = None,
                            eta_seconds: float | None = None) -> str:
@@ -363,6 +382,7 @@ class App:
         self.last_progress_info = None
         self._last_clock_tick = -1
         self._active_task_id: str | None = None
+        self._active_video_path = ""
         self._active_queue_pos = (0, 0)
         self._last_preview_duration = 30.0
         self._current_is_preview = False
@@ -1749,7 +1769,7 @@ class App:
                     notes.append("影院均衡高光：Gamma 2.2 通透暗部（纯黑 0 nit）+ 无凹陷云层雪地高光层次 + 等色度肤色保护，峰值直达 1000 nit。")
             elif style_key == "adaptive":
                 params = resolve_curve_params(style_key, *self._current_curve_overrides())
-                notes.append(f"自适应高光：结合局部和全画面亮度调节高光，抑制肤色斑驳，峰值上限 {params['peak_int']} nit。")
+                notes.append(f"自适应高光随画面明暗调节，峰值上限 {params['peak_int']} nit。降噪、去色带和左右对比会使用软件解码。")
             elif style_key == "natural":
                 g_ov, b_ov, p_ov = self._current_curve_overrides()
                 cp = resolve_curve_params("natural", g_ov, b_ov, p_ov)
@@ -1790,10 +1810,10 @@ class App:
                 notes.append(f"自定义目标码率已启用：按 {bps_ov:g} Mbps VBR 编码（保留当前档位编码速度预设）。")
             elif cq_ov is not None:
                 notes.append(f"自定义质量值已启用：CQ/ICQ/CQP/CRF = {cq_ov}（数值越大体积越小）。")
-            elif not is_rtx_sdr and enc_key == "vulkan":
-                notes.append("Vulkan 编码（实验）：符合条件时使用显存零拷贝。自适应高光、降噪、去色带和左右对比需要软件解码。")
             elif not is_rtx_sdr and self.multipass.get() and enc_key in ("auto", "nvenc"):
                 notes.append("NVENC 双遍分析已启用：码率分配更精细，耗时约增加 30%～80%。")
+        if enc_key == "vulkan" and not is_rtx_sdr and not is_lossless:
+            notes.append("支持零拷贝时可减少内存与显存间的数据传输，未必更快。NVIDIA 显卡建议先选“自动”。")
         if not is_rtx_sdr and self.background_mode.get():
             notes.append("后台低占用模式已开启：解码与滤镜限制 ≤4 线程（速度略降，前台更流畅）。")
         self.encoding_note.set("\n".join(notes))
@@ -2540,6 +2560,7 @@ class App:
 
     def _begin_run_state(self, is_queue: bool, is_preview: bool):
         self.running = True
+        self._active_video_path = ""
         self._can_keep_partial = False
         self.last_output = ""
         self.last_report = ""
@@ -2937,7 +2958,7 @@ class App:
                                 suffix = "（含无损）" if info.get("lossless") else "（无损需用 CPU）"
                                 hw_labels.append(info["short_label"] + suffix)
                         if self.detected_encoders.get("vulkan", {}).get("available"):
-                            hw_labels.append("Vulkan 零拷贝")
+                            hw_labels.append("Vulkan 编码（实验）")
                         if hw_labels:
                             enc_part = "显卡加速：" + "、".join(hw_labels)
                         else:
@@ -2945,7 +2966,7 @@ class App:
                         if not hw_labels:
                             gpu_part = "；色彩管线：CPU 浮点滤镜"
                         elif (self.gpu_filter_caps or {}).get("libplacebo_shader"):
-                            gpu_part = "；色彩管线：Vulkan/libplacebo 全速"
+                            gpu_part = "；可用 GPU 滤镜：libplacebo"
                         else:
                             gpu_part = "；色彩管线：多线程 CPU SIMD"
                         dv_part = ""
@@ -2965,6 +2986,7 @@ class App:
                     if not self._can_keep_partial:
                         self.detail.set("RTX 外置引擎无法中途保留片段，取消将丢弃本次进度。")
                 elif stage == "queue_task_start":
+                    self._active_video_path = ""
                     self._can_keep_partial = False
                     self._update_keep_partial_button()
                     self._active_task_id = p["task_id"]
@@ -3022,7 +3044,7 @@ class App:
                         f"[队列 {self._active_queue_pos[0]}/{self._active_queue_pos[1]}] "
                         if self.queue_running and self._active_queue_pos[1] > 0 else ""
                     )
-                    self.status.set(prefix + p["message"])
+                    self.status.set(prefix + (self._active_video_path or p["message"]))
                 elif stage == "stopping":
                     self.save_partial_button.configure(state="disabled")
                     self.pause_button.configure(state="disabled", text="暂停", style="TButton")
@@ -3038,8 +3060,11 @@ class App:
                         f"[队列 {self._active_queue_pos[0]}/{self._active_queue_pos[1]}] "
                         if self.queue_running and self._active_queue_pos[1] > 0 else ""
                     )
+                    if stage == "encoding" and p.get("plan"):
+                        self._active_video_path = format_video_path(p["plan"])
                     if not self.paused:
-                        self.status.set(q_prefix + p["message"])
+                        message = self._active_video_path if stage == "encoding" else ""
+                        self.status.set(q_prefix + (message or p["message"]))
                     if self._active_task_id and stage in ("encoding", "verifying"):
                         lbl = f"已暂停 {pct:.1f}%" if self.paused else ("校验中 99%" if stage == "verifying" else f"转换中 {pct:.1f}%")
                         self._update_queue_row_status(self._active_task_id, "paused" if self.paused else "running", lbl)
@@ -3117,7 +3142,8 @@ class App:
                     self.set_busy(False)
                     if stage == "finished":
                         self._remember_output(p["result"])
-                        encoder_label = p["result"].get("plan", {}).get("encoder_label")
+                        plan = p["result"].get("plan", {})
+                        encoder_label = format_video_path(plan) or plan.get("encoder_label")
                         is_partial = bool(p["result"].get("partial"))
                         skipped_verify = bool(p["result"].get("skipped_lossless_verify"))
                         self.progress.set(100.0)

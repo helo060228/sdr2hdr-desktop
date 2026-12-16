@@ -119,6 +119,30 @@ class DesktopFlowTests(unittest.TestCase):
         self.ui.hdr_style.set(next(k for k, v in app.STYLE_LABELS.items() if v == key))
         self.ui._on_style_selected()
 
+    def test_vulkan_path_follows_the_running_job(self):
+        ui = self.ui
+        ui.encoder.set(next(k for k, v in app.ENCODER_LABELS.items() if v == "vulkan"))
+        self.assertNotIn("零拷贝", ui.encoder.get())
+        self.select_style("adaptive")
+        self.assertIn("NVIDIA", ui.encoding_note.get())
+        ui._begin_run_state(True, False)
+        for index, zero_copy in enumerate((True, False), 1):
+            ui.queue.put(dict(stage="queue_task_start", task_id=str(index), index=index, total_count=2,
+                              name="test.mp4"))
+            plan = dict(encoder="vulkan", hdr_style="adaptive", gpu_filter=True, adaptive_gpu=True,
+                        vulkan_hwdec=zero_copy, vulkan_zero_copy=zero_copy)
+            ui.queue.put(dict(stage="encoding", plan=plan, message="start"))
+            ui.queue.put(dict(stage="encoding", seconds=1, total=10, percent=10, message="tick"))
+            ui.poll()
+            self.assertIn(f"[队列 {index}/2]", ui.status.get())
+            self.assertIn("GPU 自适应高光", ui.status.get())
+            self.assertEqual("零拷贝" in ui.status.get(), zero_copy)
+            self.assertEqual("软件解码" in ui.status.get(), not zero_copy)
+            self.assertIn("1.0 / 10.0", ui.detail.get())
+        ui.queue.put(dict(stage="verifying", percent=99, message="正在检查文件"))
+        ui.poll()
+        self.assertIn("正在检查文件", ui.status.get())
+
     def test_power_requires_a_successful_batch(self):
         with patch.object(self.ui, "_maybe_schedule_power_action") as schedule:
             for success, failures, stopped in ((1, 1, False), (0, 1, False), (1, 0, True), (2, 0, False)):

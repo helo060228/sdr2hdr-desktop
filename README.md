@@ -1,10 +1,10 @@
 # SDR2HDR Desktop
 
-一个面向 Windows 的离线视频转换工具：支持将普通 **SDR 视频** 和 **杜比视界（Dolby Vision Profile 5 / 7 / 8.1 / 8.4）** 转换为标准 **HDR10**，支持 NVIDIA / Intel / AMD / Vulkan 全显存零拷贝显卡硬件加速与 CPU 自动回退，提供五档画面编码（含「接近原片大小」与自动逐帧校验的画面无损）、可选曲线微调滑块、外置 **NVIDIA RTX AI HDR** 插件管线与双声道虚拟环绕。
+一个面向 Windows 的离线视频转换工具，支持将普通 **SDR 视频** 和 **杜比视界（Dolby Vision Profile 5 / 7 / 8.1 / 8.4）** 转换为 **HDR10**，支持 NVIDIA / Intel / AMD 硬件加速、Vulkan 编码和 CPU 编码。提供五档画面编码（含「接近原片大小」与逐帧校验的画面无损）、曲线微调、外置 **NVIDIA RTX AI HDR** 引擎与双声道虚拟环绕。
 
 ![SDR2HDR Desktop 界面](assets/app.png)
 
-**v1.8.1** 修复了展开曲线微调、切换全屏和还原窗口时的界面错位与抖动。[下载 Windows 版](https://github.com/helo060228/sdr2hdr-desktop/releases/latest) · [版本说明](docs/release-notes.md)
+**v1.8.2** 优化了自适应高光的 GPU 处理速度和画面对比度，转换时可以查看实际解码、滤镜及编码路径。[下载 Windows 版](https://github.com/helo060228/sdr2hdr-desktop/releases/latest) · [版本说明](docs/release-notes.md)
 
 ## 功能
 
@@ -18,9 +18,9 @@
 - **杜比视界（DV）转 HDR10**：自动识别 Profile 5 / 7 / 8.1 / 8.4——
   - **Profile 8.1 / Profile 7（含 HDR10 兼容层）**：秒级无损直剥（不重编码，保留原生 10-bit HDR10 基础层并剥离 RPU／增强层，零画质损失，并兼容未标注容器矩阵的蓝光 Remux）；
   - **Profile 5（IPTPQc2，普通屏幕偏绿偏紫）与 Profile 8.4（HLG 杜比视界）**：通过 **Vulkan 硬解 + `libplacebo`** 进行杜比视界色彩还原，再由显卡硬编或 CPU 导出标准 HDR10。
-- **全平台满速硬件加速 + Vulkan 全显存零拷贝（实验）**：
-  - 默认解除旧版 4 线程限速，全线程解码配合轻量化 `libplacebo`（无缩放时双线性采样、关闭冗余抖动）与 `NVIDIA NVENC` / `Intel QSV`（快速档免 `ExtBRC`）/ `AMD AMF` 释放显卡满速吞吐；需要边转码边玩游戏或前台办公时，可在高级面板勾选 **后台低占用模式（限 ≤4 线程）**（命令行：`--background`）。
-  - 新增 **Vulkan 全显存零拷贝 (`hevc_vulkan`，实验)** 编码器选项：`Vulkan Video 硬解 → libplacebo 显存着色器 → hevc_vulkan` 全程驻留显存免 PCIe 回读，并自动经 `hevc_metadata` 写入完整 HDR10 信号标记。
+- **硬件加速与 Vulkan 编码**
+  - 自动选择通过自检的 NVENC、QSV、AMF 或 CPU 编码器。可以在高级面板勾选「后台低占用模式」（`--background`），解码和滤镜各使用至多 4 个 CPU 线程。
+  - 手动选择「Vulkan 编码（实验）」时，支持的片源可通过 Vulkan 硬解、GPU 滤镜和 `hevc_vulkan` 让视频帧留在显存中。零拷贝减少内存与显存间的传输，实际速度由整条处理路径决定。
 - 保持原尺寸和帧率，或选择短边 1440 / 2160 的输出尺寸。
 - 编码方式包括极速轻量、标准画质、精细画质、接近原片大小（有损）和画面无损。目标体积由视频时长、原文件大小及所选音轨和字幕估算。
 - 无损档自动比较编码前后每一帧的像素摘要，全部一致才保存最终文件；MKV 片段试转按视频轨真实时间戳精确校验并裁剪跨边界的直拷音轨与字幕。
@@ -52,14 +52,14 @@ Windows 程序包已包含 Python 运行环境，无需另装 Python；FFmpeg �
 1. **影院均衡高光（balanced）** 以 235 nit 为基准，在相对线性亮度超过 0.58 后逐步扩展到 1000 nit。
 2. **柔和暗室保护（`natural`，450 nit）**：采用 `BT.1886 (Gamma 2.4)` 线性光 BT.709→BT.2020 等色度映射，漫反射基准 `190 nits`（拐点 `Y = 0.62` 以上平滑抬升至 `450 nits` 峰值，`MaxCLL = 450 / MaxFALL = 0`），观感更柔和，适合全黑暗室。
 3. **高对比风格（`vivid`，原版）**：在非线性浮点 RGB 中施加 `U/V × 0.56` 色差增益与逐通道固定对数曲线 `q = 0.65 × ln(1 + 5 × max(x, 0)) / ln(6)`（上限 1000 尼特，中性白约 390.5 尼特），适合动漫与偏暗的高对比风格化呈现。
-4. **自适应高光（adaptive）** 结合每帧的平均亮度和模糊后的局部亮度，在两条曲线间连续混合。较暗背景上的点状亮光有更大的增强幅度，暖色保护由颜色估算。该模式支持 GPU 着色器和 CPU 3D LUT，亮度分析和混合需要 CPU 参与。
+4. **自适应高光（adaptive）** 结合每帧的平均亮度和模糊后的局部亮度，在两条曲线间连续混合。暗背景上的点状亮光有更大的增强幅度，暖色保护由颜色估算。通过自检后，显卡可在同一个滤镜中完成亮度分析和混合。CPU 与画面无损路径使用两张 3D LUT。
 
 
 无论哪种风格，都不会凭空恢复原 SDR 片源已经剪裁或丢失的高光细节。
 
 ## 五档编码与硬件加速
 
-程序默认自动选择已通过自检的显卡硬件编码器（自动优先级：`NVIDIA NVENC` > `Intel QSV` > `AMD AMF` > `CPU x265`；也可手动切换实验性的 **Vulkan 全显存零拷贝 `hevc_vulkan`**），统一采用 4 秒关键帧间隔（`-g fps×4`）兼顾压缩率与拖动／平台兼容，各档码率已针对 10-bit HDR10 完成均衡校准：
+程序自动选择编码器，优先级为 `NVIDIA NVENC` > `Intel QSV` > `AMD AMF` > `CPU x265`，也可手动选择实验性 Vulkan 编码器。关键帧间隔约为 4 秒。
 
 - **极速轻量（小体积）**：CPU `x265 ultrafast / CRF 24`；NVENC `p2 / VBR CQ 28`；QSV `veryfast / ICQ 26`（不启用 `ExtBRC/MBBRC`，最大化 4K 编码吞吐）；AMF `speed / CQP 28`；Vulkan `QP 28`（4K25 常见片源码率约 `7～8 Mbps`，适合 60 集剧集批量快转）。
 - **标准画质**：CPU `x265 fast / CRF 21`；NVENC `p4 / VBR CQ 25`；QSV `faster / ICQ 23`（支持时自动开启 `extbrc/mbbrc`）；AMF `balanced / CQP 25`；Vulkan `QP 25`（兼顾速度与 ~`10～11 Mbps` 扎实画质）。
